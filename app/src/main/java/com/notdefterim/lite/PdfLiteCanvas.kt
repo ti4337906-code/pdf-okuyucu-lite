@@ -7,6 +7,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.OverScroller
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -15,7 +16,7 @@ import kotlin.math.*
 
 class PdfReaderView(context: Context) : View(context) {
     var pageCount: Int = 0
-        set(value) { if (field != value) { field = value; rebuildMetrics(); invalidate() } }
+        set(value) { if (field != value) { field = value; rebuildMetrics(); clampPan(); invalidate() } }
     var pageRatios: List<Float> = emptyList()
         set(value) {
             if (field != value) {
@@ -37,7 +38,7 @@ class PdfReaderView(context: Context) : View(context) {
                 field = value
                 panX = 0f
                 panY = if (!value && currentSinglePage in cachedTops.indices) {
-                    -(cachedTops[currentSinglePage] * totalScale())
+                    -(cachedTops[currentSinglePage] * totalScale()) + 28f
                 } else {
                     0f
                 }
@@ -62,7 +63,6 @@ class PdfReaderView(context: Context) : View(context) {
     var darkInvert: Boolean = false
         set(value) { if (field != value) { field = value; invalidate() } }
 
-    // Finger-first: drawEnabled = false means 1-finger scrolls smoothly; true = 1-finger marks up
     var drawEnabled: Boolean = false
     var isHighlighterTool: Boolean = true
     var isEraserTool: Boolean = false
@@ -78,29 +78,41 @@ class PdfReaderView(context: Context) : View(context) {
     var onScrollFractionChanged: ((Float) -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null
     var onSingleTap: (() -> Unit)? = null
+    var onUserScrolled: (() -> Unit)? = null
 
     private var zoomFactor = 1f
     private var panX = 0f
     private var panY = 0f
     private var lastPanX = 0f
     private var lastPanY = 0f
+    private var downX = 0f
+    private var downY = 0f
     private var isPanning = false
     private var isFingerScrolling = false
 
-    private val scroller = OverScroller(context)
+    private var lastReportedPage = -1
+    private var lastReportedFrac = -1f
+
+    private val scroller = OverScroller(context).apply {
+        setFriction(ViewConfiguration.getScrollFriction() * 0.78f)
+    }
     private var velocityTracker: VelocityTracker? = null
-    private val pageGapV = 22f
+    private val pageGapV = 20f
 
     private var cachedHeights = FloatArray(0)
     private var cachedTops = FloatArray(0)
-    private var cachedTotalH = 1414f
+    private var cachedContentH = 1414f
 
     private val activePoints = mutableListOf<PointF>()
     private val activePath = Path()
     private var activeDrawPage = 0
 
+    // Pre-allocated drawing objects for zero-GC 120Hz scrolling
+    private val pageRect = RectF()
+    private val searchRect = RectF()
+    private val reusablePath = Path()
+
     // Ergonomic Night Mode: matte charcoal (#11110F) background + warm off-white (#E0DACC) text
-    // Reduces blue-light glare and prevents white-on-black halation during long night reading
     private val invertPaint = Paint().apply {
         colorFilter = ColorMatrixColorFilter(
             floatArrayOf(
@@ -126,7 +138,7 @@ class PdfReaderView(context: Context) : View(context) {
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val prev = zoomFactor
-            val next = (zoomFactor * detector.scaleFactor).coerceIn(0.8f, 4.5f)
+            val next = (zoomFactor * detector.scaleFactor).coerceIn(0.85f, 4.5f)
             if (next != prev) {
                 val r = next / prev
                 panX = detector.focusX - (detector.focusX - panX) * r
@@ -178,12 +190,19 @@ class PdfReaderView(context: Context) : View(context) {
         }
         cachedHeights = hArr
         cachedTops = tArr
-        cachedTotalH = if (n == 0) 1414f else y - pageGapV + 60f
+        cachedContentH = if (n == 0) 1414f else (y - pageGapV - 12f)
     }
 
     private fun baseScale(): Float = if (width > 0) (width - 20f).coerceAtLeast(100f) / 1000f else 1f
     private fun totalScale(): Float = baseScale() * zoomFactor
     private fun leftMargin(): Float = 10f
+
+    private fun currentContentDocHeight(): Float =
+        if (singlePageMode && currentSinglePage in cachedHeights.indices) {
+            cachedHeights[currentSinglePage]
+        } else {
+            cachedContentH
+        }
 
     private fun minPanX(): Float {
         val s = totalScale()
@@ -191,14 +210,23 @@ class PdfReaderView(context: Context) : View(context) {
         return (width - docW).coerceAtMost(0f)
     }
 
-    private fun minPanY(): Float {
+    /**
+     * Vertical bounds with automatic screen centering for single-page mode
+     * and short (few-page) PDFs whose rendered height fits inside the viewport.
+     */
+    private fun panYBounds(): Pair<Float, Float> {
+        if (height <= 0) return 0f to 0f
         val s = totalScale()
-        val h = if (singlePageMode && currentSinglePage in cachedHeights.indices) {
-            cachedHeights[currentSinglePage] + 40f
-        } else {
-            cachedTotalH
+        val scaledH = currentContentDocHeight() * s
+        val topPad = 24f
+        val botPad = 48f
+        if (scaledH + topPad + botPad <= height) {
+            val centered = (height - scaledH) / 2f - 12f * s
+            return centered to centered
         }
-        return (height - h * s).coerceAtMost(0f)
+        val maxY = topPad - 12f * s
+        val minY = height - (12f * s + scaledH) - botPad
+        return minY to maxY
     }
 
     private fun clampPan() {
@@ -206,43 +234,66 @@ class PdfReaderView(context: Context) : View(context) {
         val s = totalScale()
         val contentW = 1000f * s
         panX = if (contentW <= width - 20f) (width - contentW) / 2f - leftMargin() else panX.coerceIn(minPanX(), 0f)
-        panY = panY.coerceIn(minPanY(), 0f)
+        val (minY, maxY) = panYBounds()
+        panY = panY.coerceIn(minY, maxY)
     }
 
-    private fun notifyScroll() {
-        val minY = minPanY()
-        val frac = if (minY < -1f) (panY / minY).coerceIn(0f, 1f) else 0f
-        onScrollFractionChanged?.invoke(frac)
+    private fun notifyScroll(fromUser: Boolean) {
+        val (minY, maxY) = panYBounds()
+        val span = maxY - minY
+        val frac = if (span > 1f) ((maxY - panY) / span).coerceIn(0f, 1f) else 0f
+        if (abs(frac - lastReportedFrac) > 0.0005f) {
+            lastReportedFrac = frac
+            onScrollFractionChanged?.invoke(frac)
+        }
+        if (fromUser && span > 1f) {
+            onUserScrolled?.invoke()
+        }
         if (!singlePageMode && cachedTops.isNotEmpty()) {
-            val docY = screenToDocY(height * 0.35f)
+            val docY = screenToDocY(height * 0.4f)
             val (p, _) = findPageAtDocY(docY)
-            onActivePageChanged?.invoke(p)
+            if (p != lastReportedPage) {
+                lastReportedPage = p
+                onActivePageChanged?.invoke(p)
+            }
         }
     }
 
     fun setScrollFraction(frac: Float) {
         scroller.forceFinished(true)
-        panY = minPanY() * frac.coerceIn(0f, 1f)
+        val (minY, maxY) = panYBounds()
+        val span = maxY - minY
+        if (span > 1f) {
+            panY = maxY - span * frac.coerceIn(0f, 1f)
+        }
         clampPan()
-        notifyScroll()
+        notifyScroll(fromUser = true)
         invalidate()
     }
 
     fun jumpToPage(pageIdx: Int, rect: RectF?) {
         scroller.forceFinished(true)
-        highlightPageIdx = pageIdx
+        val safeIdx = pageIdx.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        highlightPageIdx = if (rect != null) safeIdx else -1
         highlightRect = rect
         if (singlePageMode) {
-            currentSinglePage = pageIdx.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            currentSinglePage = safeIdx
             panY = 0f
-        } else if (pageIdx in cachedTops.indices) {
-            val docY = cachedTops[pageIdx] + (rect?.centerY() ?: 0f)
-            panY = -(docY * totalScale() - height * 0.3f)
+        } else if (safeIdx in cachedTops.indices) {
+            val docY = cachedTops[safeIdx] + (rect?.centerY() ?: 0f)
+            panY = if (rect != null) {
+                -(docY * totalScale() - height * 0.3f)
+            } else {
+                -(docY * totalScale()) + 24f
+            }
         }
         clampPan()
-        onActivePageChanged?.invoke(pageIdx)
-        val minY = minPanY()
-        val frac = if (minY < -1f) (panY / minY).coerceIn(0f, 1f) else 0f
+        lastReportedPage = safeIdx
+        onActivePageChanged?.invoke(safeIdx)
+        val (minY, maxY) = panYBounds()
+        val span = maxY - minY
+        val frac = if (span > 1f) ((maxY - panY) / span).coerceIn(0f, 1f) else 0f
+        lastReportedFrac = frac
         onScrollFractionChanged?.invoke(frac)
         invalidate()
     }
@@ -258,7 +309,7 @@ class PdfReaderView(context: Context) : View(context) {
             panX = scroller.currX.toFloat()
             panY = scroller.currY.toFloat()
             clampPan()
-            notifyScroll()
+            notifyScroll(fromUser = true)
             postInvalidateOnAnimation()
         }
     }
@@ -296,7 +347,7 @@ class PdfReaderView(context: Context) : View(context) {
                 MotionEvent.ACTION_MOVE -> if (isPanning) {
                     panX += cx - lastPanX; panY += cy - lastPanY
                     lastPanX = cx; lastPanY = cy
-                    clampPan(); notifyScroll(); invalidate()
+                    clampPan(); notifyScroll(fromUser = true); invalidate()
                 }
                 MotionEvent.ACTION_POINTER_UP -> isPanning = false
             }
@@ -312,23 +363,43 @@ class PdfReaderView(context: Context) : View(context) {
                 MotionEvent.ACTION_DOWN -> {
                     scroller.forceFinished(true)
                     isFingerScrolling = true
+                    downX = event.x; downY = event.y
                     lastPanX = event.x; lastPanY = event.y
                 }
                 MotionEvent.ACTION_MOVE -> if (isFingerScrolling) {
                     if (zoomFactor > 1.01f) panX += event.x - lastPanX
                     panY += event.y - lastPanY
                     lastPanX = event.x; lastPanY = event.y
-                    clampPan(); notifyScroll(); invalidate()
+                    clampPan(); notifyScroll(fromUser = true); invalidate()
                 }
                 MotionEvent.ACTION_UP -> {
                     isFingerScrolling = false
+                    val dxTotal = event.x - downX
+                    val dyTotal = event.y - downY
                     velocityTracker?.let { vt ->
-                        vt.computeCurrentVelocity(1000, 14000f)
-                        val vx = if (zoomFactor > 1.01f) vt.xVelocity.toInt() else 0
+                        vt.computeCurrentVelocity(1000, 15000f)
+                        val vx = vt.xVelocity.toInt()
                         val vy = vt.yVelocity.toInt()
-                        if (abs(vy) > 120 || abs(vx) > 120) {
-                            scroller.fling(panX.toInt(), panY.toInt(), vx, vy, minPanX().toInt(), 0, minPanY().toInt(), 0)
-                            postInvalidateOnAnimation()
+                        // In single-page mode at 1x zoom, horizontal swipe flips pages naturally
+                        if (singlePageMode && zoomFactor <= 1.03f && abs(dxTotal) > 90f && abs(dxTotal) > abs(dyTotal) * 1.4f) {
+                            val nextP = if (dxTotal < 0) (currentSinglePage + 1).coerceAtMost(pageCount - 1)
+                            else (currentSinglePage - 1).coerceAtLeast(0)
+                            if (nextP != currentSinglePage) {
+                                jumpToPage(nextP, null)
+                            }
+                        } else {
+                            val (minY, maxY) = panYBounds()
+                            val fVx = if (zoomFactor > 1.01f) vx else 0
+                            val fVy = if (maxY - minY > 1f) vy else 0
+                            if (abs(fVy) > 100 || abs(fVx) > 100) {
+                                scroller.fling(
+                                    panX.toInt(), panY.toInt(),
+                                    fVx, fVy,
+                                    minPanX().toInt(), 0,
+                                    minY.toInt(), maxY.toInt()
+                                )
+                                postInvalidateOnAnimation()
+                            }
                         }
                         vt.recycle()
                     }
@@ -342,7 +413,7 @@ class PdfReaderView(context: Context) : View(context) {
             return true
         }
 
-        // Finger markup mode (drawEnabled == true)
+        // Finger markup mode (only active when explicitly turned on from menu)
         val docX = screenToDocX(event.x)
         val docY = screenToDocY(event.y)
         val (hitPage, localY) = findPageAtDocY(docY)
@@ -398,21 +469,30 @@ class PdfReaderView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (pageCount <= 0) return
         val s = totalScale()
-        val visTop = screenToDocY(0f) - 40f
-        val visBot = screenToDocY(height.toFloat()) + 40f
+        val visTop = screenToDocY(0f) - 60f
+        val visBot = screenToDocY(height.toFloat()) + 60f
 
         canvas.save()
         canvas.translate(leftMargin() + panX, panY)
         canvas.scale(s, s)
 
-        val indices = if (singlePageMode && currentSinglePage in 0 until pageCount) {
-            listOf(currentSinglePage)
+        val startIdx: Int
+        val endIdx: Int
+        if (singlePageMode) {
+            val p = currentSinglePage.coerceIn(0, pageCount - 1)
+            startIdx = p
+            endIdx = p
+        } else if (cachedTops.isNotEmpty()) {
+            startIdx = findPageAtDocY(visTop).first.coerceIn(0, pageCount - 1)
+            endIdx = findPageAtDocY(visBot).first.coerceIn(startIdx, pageCount - 1)
         } else {
-            (0 until pageCount).toList()
+            startIdx = 0
+            endIdx = (pageCount - 1).coerceAtLeast(0)
         }
 
-        for (i in indices) {
+        for (i in startIdx..endIdx) {
             val yOff = if (singlePageMode) 12f else cachedTops.getOrElse(i) { 12f }
             val pageH = cachedHeights.getOrElse(i) { 1414f }
             if (singlePageMode || (yOff + pageH >= visTop && yOff <= visBot)) {
@@ -420,24 +500,23 @@ class PdfReaderView(context: Context) : View(context) {
                 canvas.translate(0f, yOff)
                 canvas.clipRect(0f, 0f, 1000f, pageH)
 
+                pageRect.set(0f, 0f, 1000f, pageH)
                 val bmp = pageBitmaps.getOrNull(i)
-                if (bmp != null) {
-                    canvas.drawBitmap(bmp, null, RectF(0f, 0f, 1000f, pageH), if (darkInvert) invertPaint else null)
+                if (bmp != null && !bmp.isRecycled) {
+                    canvas.drawBitmap(bmp, null, pageRect, if (darkInvert) invertPaint else null)
                 } else {
-                    canvas.drawRoundRect(RectF(0f, 0f, 1000f, pageH), 10f, 10f, paperPaint)
+                    canvas.drawRoundRect(pageRect, 10f, 10f, paperPaint)
                 }
 
-                // Highlighters & Pen strokes
                 strokesByPage[i]?.forEach { st ->
                     if (st.points.size >= 2) {
                         strokePaint.color = st.colorArgb
                         strokePaint.alpha = if (st.isHighlighter) 110 else 255
                         strokePaint.strokeWidth = st.width
-                        val p = Path().apply {
-                            moveTo(st.points[0].x, st.points[0].y)
-                            for (k in 1 until st.points.size) lineTo(st.points[k].x, st.points[k].y)
-                        }
-                        canvas.drawPath(p, strokePaint)
+                        reusablePath.reset()
+                        reusablePath.moveTo(st.points[0].x, st.points[0].y)
+                        for (k in 1 until st.points.size) reusablePath.lineTo(st.points[k].x, st.points[k].y)
+                        canvas.drawPath(reusablePath, strokePaint)
                     }
                 }
 
@@ -450,9 +529,9 @@ class PdfReaderView(context: Context) : View(context) {
 
                 if (i == highlightPageIdx) {
                     highlightRect?.let { hr ->
-                        val r = RectF(hr.left - 8f, hr.top - 8f, hr.right + 8f, hr.bottom + 8f)
-                        canvas.drawRoundRect(r, 6f, 6f, searchFillPaint)
-                        canvas.drawRoundRect(r, 6f, 6f, searchBorderPaint)
+                        searchRect.set(hr.left - 8f, hr.top - 8f, hr.right + 8f, hr.bottom + 8f)
+                        canvas.drawRoundRect(searchRect, 6f, 6f, searchFillPaint)
+                        canvas.drawRoundRect(searchRect, 6f, 6f, searchBorderPaint)
                     }
                 }
 
@@ -490,6 +569,7 @@ fun PdfReaderCanvas(
     onScrollFractionChanged: (Float) -> Unit,
     onZoomChanged: (Float) -> Unit,
     onSingleTap: () -> Unit = {},
+    onUserScrolled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -502,6 +582,7 @@ fun PdfReaderCanvas(
                 this.onScrollFractionChanged = onScrollFractionChanged
                 this.onZoomChanged = onZoomChanged
                 this.onSingleTap = onSingleTap
+                this.onUserScrolled = onUserScrolled
             }
         },
         update = { view ->
@@ -523,6 +604,7 @@ fun PdfReaderCanvas(
             view.onScrollFractionChanged = onScrollFractionChanged
             view.onZoomChanged = onZoomChanged
             view.onSingleTap = onSingleTap
+            view.onUserScrolled = onUserScrolled
 
             val tags = (view.tag as? IntArray) ?: intArrayOf(0, 0, 0)
             if (jumpTrigger > 0 && tags[0] != jumpTrigger) view.jumpToPage(jumpTargetPage, jumpTargetRect)

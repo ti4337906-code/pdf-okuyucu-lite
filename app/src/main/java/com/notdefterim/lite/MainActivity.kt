@@ -863,6 +863,8 @@ class MainActivity : ComponentActivity() {
         var targetScrollFraction by remember { mutableFloatStateOf(0f) }
         var scrollFraction by remember { mutableFloatStateOf(0f) }
         var isDraggingScrollbar by remember { mutableStateOf(false) }
+        var scrollbarVisible by remember { mutableStateOf(false) }
+        var scrollActivityTick by remember { mutableIntStateOf(0) }
         var resetZoomTrigger by remember { mutableIntStateOf(0) }
         var metaLoaded by remember(pdfPath) { mutableStateOf(false) }
         var optProgress by remember(pdfPath) { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -930,23 +932,48 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        LaunchedEffect(activePageIdx, pageCount, metaLoaded, pdfPath) {
-            if (!metaLoaded || pageBitmaps.size != pageCount) return@LaunchedEffect
-            val winStart = (activePageIdx - 5).coerceAtLeast(0)
-            val winEnd = (activePageIdx + 7).coerceAtMost(pageCount - 1)
-            val bmps = pageBitmaps.toMutableList()
-            var changed = false
-            for (i in bmps.indices) {
-                if (i < winStart || i > winEnd) {
-                    if (bmps[i] != null) { bmps[i] = null; changed = true }
-                } else if (bmps[i] == null) {
-                    bmps[i] = withContext(Dispatchers.IO) {
-                        PdfLiteEngine.renderPageBitmap(this@MainActivity, pdfPath, i, 1200)
-                    }
-                    changed = true
+        // Auto-hide fast scrollbar 1.4s after user stops scrolling
+        LaunchedEffect(scrollActivityTick, isDraggingScrollbar) {
+            if (scrollActivityTick > 0 || isDraggingScrollbar) {
+                scrollbarVisible = true
+                if (!isDraggingScrollbar) {
+                    delay(1400L)
+                    scrollbarVisible = false
                 }
             }
-            if (changed) pageBitmaps = bmps
+        }
+
+        // Priority-ordered incremental sliding window (renders active page immediately, then outward)
+        LaunchedEffect(activePageIdx, pageCount, metaLoaded, pdfPath) {
+            if (!metaLoaded || pageBitmaps.size != pageCount) return@LaunchedEffect
+            val winStart = (activePageIdx - 4).coerceAtLeast(0)
+            val winEnd = (activePageIdx + 6).coerceAtMost(pageCount - 1)
+            val bmps = pageBitmaps.toMutableList()
+            var cleared = false
+            for (i in bmps.indices) {
+                if ((i < winStart || i > winEnd) && bmps[i] != null) {
+                    bmps[i] = null
+                    cleared = true
+                }
+            }
+            if (cleared) pageBitmaps = bmps.toList()
+
+            val order = (winStart..winEnd).sortedBy { kotlin.math.abs(it - activePageIdx) }
+            var loadedSincePublish = 0
+            for (i in order) {
+                if (!isActive) break
+                if (bmps[i] == null) {
+                    bmps[i] = withContext(Dispatchers.IO) {
+                        PdfLiteEngine.renderPageBitmap(this@MainActivity, pdfPath, i, PdfLiteEngine.RENDER_WIDTH)
+                    }
+                    loadedSincePublish++
+                    if (i == activePageIdx || loadedSincePublish >= 2) {
+                        pageBitmaps = bmps.toList()
+                        loadedSincePublish = 0
+                    }
+                }
+            }
+            if (loadedSincePublish > 0) pageBitmaps = bmps.toList()
         }
 
         if (showGoToPageDialog) {
@@ -1113,14 +1140,23 @@ class MainActivity : ComponentActivity() {
                 onSingleTap = {
                     if (!showSearchBar) chromeVisible = !chromeVisible
                 },
+                onUserScrolled = {
+                    scrollActivityTick++
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Fast scrollbar
-            if (!singlePageMode && pageCount > 1) {
+            // Fast scrollbar (auto-hides unless user is actively scrolling or dragging)
+            AnimatedVisibility(
+                visible = !singlePageMode && pageCount > 1 && (scrollbarVisible || isDraggingScrollbar),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+            ) {
                 BoxWithConstraints(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
                         .fillMaxHeight()
                         .statusBarsPadding()
                         .navigationBarsPadding()
@@ -1233,6 +1269,11 @@ class MainActivity : ComponentActivity() {
                             }
                             DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }, modifier = Modifier.background(LITE_CARD)) {
                                 DropdownMenuItem(
+                                    text = { Text(if (drawEnabled) "İşaretleme Modunu Kapat" else "İşaretleme Modu (Kalem)", color = Color.White) },
+                                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = if (drawEnabled) PDF_RED else Color(0xFFFFD60A)) },
+                                    onClick = { showMoreMenu = false; drawEnabled = !drawEnabled; if (drawEnabled) chromeVisible = true }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Sayfalara Böl (Ayır)", color = Color.White) },
                                     leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null, tint = PDF_RED) },
                                     onClick = { showMoreMenu = false; showSplitDialog = true }
@@ -1274,29 +1315,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            // Minimal floating page pill when chrome is hidden (immersive reading mode)
-            if (!chromeVisible && !showSearchBar) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = LITE_CARD.copy(alpha = 0.78f),
-                    border = BorderStroke(0.6.dp, LITE_BORDER),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 12.dp)
-                        .clickable {
-                            goToPageStr = (activePageIdx + 1).toString()
-                            showGoToPageDialog = true
-                        }
-                ) {
-                    Text(
-                        "${activePageIdx + 1} / $pageCount",
-                        fontSize = 11.sp,
-                        color = Color(0xFFE4E4E7),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
-            }
+            // Pure full-screen reading when chrome is hidden
 
             // Floating Bottom Toolbar (slides smoothly on tap)
             AnimatedVisibility(
@@ -1401,18 +1420,18 @@ class MainActivity : ComponentActivity() {
                                 if (zoomLevel < 0.95f || zoomLevel > 1.05f) {
                                     AssistChip(onClick = { resetZoomTrigger++ }, label = { Text("${(zoomLevel * 100).toInt()}% ✕", fontSize = 11.sp, color = Color.White) })
                                 }
-                                FilterChip(
-                                    selected = drawEnabled,
-                                    onClick = { drawEnabled = !drawEnabled },
-                                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                    label = { Text(if (drawEnabled) "İşaretleme Açık" else "İşaretle", fontSize = 11.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        containerColor = LITE_BG,
-                                        labelColor = Color.White,
-                                        selectedContainerColor = PDF_RED,
-                                        selectedLabelColor = Color.White
+                                if (drawEnabled) {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = { drawEnabled = false },
+                                        leadingIcon = { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                        label = { Text("Bitti", fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = PDF_RED,
+                                            selectedLabelColor = Color.White
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }

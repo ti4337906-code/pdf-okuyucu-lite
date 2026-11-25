@@ -24,6 +24,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class RecentPdfItem(
     val title: String,
@@ -67,13 +68,18 @@ data class PdfMeta(
 )
 
 object PdfLiteEngine {
+    const val RENDER_WIDTH = 1120
+    private const val WEBP_QUALITY = 84
+
     private val pageCache = LruCache<String, Bitmap>(48)
     private val thumbCache = LruCache<String, Bitmap>(64)
+    private val optimizingDocs = ConcurrentHashMap.newKeySet<String>()
 
     private fun docId(pdfPath: String): String = File(pdfPath).nameWithoutExtension
 
+    // Persistent filesDir so Android/MagicOS never randomly purges optimized pages or strokes
     private fun optDir(context: Context, pdfPath: String): File =
-        File(context.cacheDir, "pdf_opt/${docId(pdfPath)}").apply { mkdirs() }
+        File(context.filesDir, "pdf_opt/${docId(pdfPath)}").apply { mkdirs() }
 
     private fun pagesDir(context: Context, pdfPath: String): File =
         File(optDir(context, pdfPath), "pages").apply { mkdirs() }
@@ -87,6 +93,47 @@ object PdfLiteEngine {
     private fun webpFormat(): Bitmap.CompressFormat =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Bitmap.CompressFormat.WEBP_LOSSY
         else @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+
+    private fun writeTextAtomic(target: File, text: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    private fun writeBitmapWebpAtomic(target: File, bmp: Bitmap, quality: Int = WEBP_QUALITY) {
+        val tmp = File(target.parentFile, "${target.name}.${Thread.currentThread().id}.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                bmp.compress(webpFormat(), quality, out)
+                out.flush()
+            }
+            if (tmp.length() > 100L) {
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            } else {
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            tmp.delete()
+        }
+    }
+
+    private fun isPageCached(file: File): Boolean = file.exists() && file.length() > 100L
+
+    private fun areAllPagesCached(context: Context, pdfPath: String, pageCount: Int): Boolean {
+        if (pageCount <= 0) return false
+        val dir = pagesDir(context, pdfPath)
+        for (i in 0 until pageCount) {
+            val f = File(dir, "p_$i.webp")
+            if (!isPageCached(f)) return false
+        }
+        return true
+    }
 
     private fun hasPdfMagicHeader(file: File): Boolean {
         return try {
@@ -202,7 +249,7 @@ object PdfLiteEngine {
         val id = docId(pdfPath)
         thumbCache.get(id)?.let { if (!it.isRecycled) return it }
         val tf = thumbFile(context, pdfPath)
-        if (tf.exists() && tf.length() > 0L) {
+        if (isPageCached(tf)) {
             try {
                 val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
                 BitmapFactory.decodeFile(tf.absolutePath, opts)?.let {
@@ -224,9 +271,7 @@ object PdfLiteEngine {
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        try {
-                            FileOutputStream(tf).use { out -> bmp.compress(webpFormat(), 85, out) }
-                        } catch (_: Exception) {}
+                        writeBitmapWebpAtomic(tf, bmp, 82)
                         thumbCache.put(id, bmp)
                         bmp
                     }
@@ -245,8 +290,16 @@ object PdfLiteEngine {
                 val ratios = List(count) { i ->
                     if (i < arr.length()) arr.getDouble(i).toFloat() else 1f / 1.414f
                 }
-                val opt = obj.optBoolean("opt", false)
-                return PdfMeta(count, ratios, opt)
+                val savedOpt = obj.optBoolean("opt", false)
+                val verifiedOpt = if (savedOpt) {
+                    // Quick sanity check on first & last page to confirm cache is intact
+                    isPageCached(pageFile(context, pdfPath, 0)) && isPageCached(pageFile(context, pdfPath, count - 1))
+                } else {
+                    areAllPagesCached(context, pdfPath, count)
+                }
+                val meta = PdfMeta(count, ratios, verifiedOpt)
+                if (verifiedOpt != savedOpt) saveMeta(context, pdfPath, meta)
+                return meta
             } catch (_: Exception) {}
         }
 
@@ -263,8 +316,10 @@ object PdfLiteEngine {
                             }
                         } else 1f / 1.414f
                     }
-                    saveMeta(context, pdfPath, PdfMeta(count, ratios, false))
-                    PdfMeta(count, ratios, false)
+                    val alreadyCached = areAllPagesCached(context, pdfPath, count)
+                    val meta = PdfMeta(count, ratios, alreadyCached)
+                    saveMeta(context, pdfPath, meta)
+                    meta
                 }
             }
         } catch (_: Exception) {
@@ -279,16 +334,16 @@ object PdfLiteEngine {
                 put("opt", meta.optimized)
                 put("r", JSONArray().apply { meta.ratios.forEach { put(it.toDouble()) } })
             }
-            File(optDir(context, pdfPath), "meta.json").writeText(obj.toString())
+            writeTextAtomic(File(optDir(context, pdfPath), "meta.json"), obj.toString())
         } catch (_: Exception) {}
     }
 
-    fun renderPageBitmap(context: Context, pdfPath: String, pageIdx: Int, targetWidth: Int = 1200): Bitmap? {
+    fun renderPageBitmap(context: Context, pdfPath: String, pageIdx: Int, targetWidth: Int = RENDER_WIDTH): Bitmap? {
         val key = "${docId(pdfPath)}:$pageIdx:$targetWidth"
         pageCache.get(key)?.let { if (!it.isRecycled) return it }
 
         val pf = pageFile(context, pdfPath, pageIdx)
-        if (pf.exists() && pf.length() > 0L) {
+        if (isPageCached(pf)) {
             try {
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
@@ -297,8 +352,12 @@ object PdfLiteEngine {
                 if (decoded != null) {
                     pageCache.put(key, decoded)
                     return decoded
+                } else {
+                    pf.delete()
                 }
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                pf.delete()
+            }
         }
 
         val file = File(pdfPath)
@@ -313,9 +372,7 @@ object PdfLiteEngine {
                         val bmp = Bitmap.createBitmap(targetWidth, h, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        try {
-                            FileOutputStream(pf).use { out -> bmp.compress(webpFormat(), 90, out) }
-                        } catch (_: Exception) {}
+                        writeBitmapWebpAtomic(pf, bmp, WEBP_QUALITY)
                         pageCache.put(key, bmp)
                         bmp
                     }
@@ -329,25 +386,41 @@ object PdfLiteEngine {
         pdfPath: String,
         meta: PdfMeta,
         startPage: Int,
-        targetWidth: Int = 1200,
+        targetWidth: Int = RENDER_WIDTH,
         isCancelled: () -> Boolean,
         onProgress: (done: Int, total: Int) -> Unit
     ) {
-        if (meta.optimized) return
+        val id = docId(pdfPath)
+        if (meta.optimized && areAllPagesCached(context, pdfPath, meta.pageCount)) return
+        if (!optimizingDocs.add(id)) return
+
         val file = File(pdfPath)
-        if (!file.exists()) return
+        if (!file.exists()) {
+            optimizingDocs.remove(id)
+            return
+        }
+
         val total = meta.pageCount
-        val order = (0 until total).sortedBy { kotlin.math.abs(it - startPage) }
-        var doneCount = 0
+        val missing = (0 until total)
+            .filter { !isPageCached(pageFile(context, pdfPath, it)) }
+            .sortedBy { kotlin.math.abs(it - startPage) }
+
+        if (missing.isEmpty()) {
+            saveMeta(context, pdfPath, meta.copy(optimized = true))
+            optimizingDocs.remove(id)
+            return
+        }
+
+        var doneCount = total - missing.size
+        onProgress(doneCount, total)
         try {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
                 PdfRenderer(fd).use { renderer ->
-                    val fmt = webpFormat()
                     var reusableBmp: Bitmap? = null
-                    for (idx in order) {
+                    for (idx in missing) {
                         if (isCancelled()) break
                         val pf = pageFile(context, pdfPath, idx)
-                        if (pf.exists() && pf.length() > 0L) {
+                        if (isPageCached(pf)) {
                             doneCount++
                             onProgress(doneCount, total)
                             continue
@@ -364,7 +437,7 @@ object PdfLiteEngine {
                                 }
                                 bmp.eraseColor(Color.WHITE)
                                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                FileOutputStream(pf).use { out -> bmp.compress(fmt, 90, out) }
+                                writeBitmapWebpAtomic(pf, bmp, WEBP_QUALITY)
                             }
                         }
                         doneCount++
@@ -373,10 +446,13 @@ object PdfLiteEngine {
                     reusableBmp?.recycle()
                 }
             }
-            if (!isCancelled() && doneCount >= total) {
+            if (!isCancelled() && areAllPagesCached(context, pdfPath, total)) {
                 saveMeta(context, pdfPath, meta.copy(optimized = true))
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            optimizingDocs.remove(id)
+        }
     }
 
     fun deletePdf(context: Context, pdfPath: String) {
@@ -384,6 +460,7 @@ object PdfLiteEngine {
             val id = docId(pdfPath)
             thumbCache.remove(id)
             File(pdfPath).delete()
+            File(context.filesDir, "pdf_opt/$id").deleteRecursively()
             File(context.cacheDir, "pdf_opt/$id").deleteRecursively()
             context.getSharedPreferences("lite_prefs", Context.MODE_PRIVATE)
                 .edit().remove("lp_$id").apply()
@@ -493,7 +570,7 @@ object PdfLiteEngine {
                     root.put(pIdx.toString(), arr)
                 }
             }
-            file.writeText(root.toString())
+            writeTextAtomic(file, root.toString())
         } catch (_: Exception) {}
     }
 
