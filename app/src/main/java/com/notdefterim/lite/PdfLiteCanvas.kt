@@ -1,616 +1,721 @@
 package com.notdefterim.lite
 
 import android.content.Context
-import android.graphics.*
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.view.VelocityTracker
 import android.view.View
-import android.view.ViewConfiguration
 import android.widget.OverScroller
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.viewinterop.AndroidView
-import kotlin.math.*
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 class PdfReaderView(context: Context) : View(context) {
+
+    var pdfPath: String = ""
     var pageCount: Int = 0
-        set(value) { if (field != value) { field = value; rebuildMetrics(); clampPan(); invalidate() } }
     var pageRatios: List<Float> = emptyList()
-        set(value) {
-            if (field != value) {
-                field = value
-                rebuildMetrics()
-                clampPan()
-                invalidate()
-            }
-        }
-    var pageBitmaps: List<Bitmap?> = emptyList()
-        set(value) { field = value; invalidate() }
-    var strokesByPage: Map<Int, List<LiteStroke>> = emptyMap()
-        set(value) { field = value; invalidate() }
+
+    var drawEnabled: Boolean = false
+    var isHighlighter: Boolean = true
+    var isEraser: Boolean = false
+    var penColor: Int = 0x66FACC15
+    var penWidthNorm: Float = 0.028f
 
     var singlePageMode: Boolean = false
         set(value) {
             if (field != value) {
                 scroller.forceFinished(true)
+                swipeOffsetX = 0f
+                if (value && pageCount > 0) {
+                    currentSinglePage = computeCurrentPageIndex().coerceIn(0, pageCount - 1)
+                }
                 field = value
+                zoomFactor = 1f
                 panX = 0f
-                panY = if (!value && currentSinglePage in cachedTops.indices) {
-                    -(cachedTops[currentSinglePage] * totalScale()) + 28f
-                } else {
-                    0f
-                }
-                clampPan()
-                invalidate()
-            }
-        }
-    var currentSinglePage: Int = 0
-        set(value) {
-            if (field != value) {
-                field = value
-                if (singlePageMode) {
-                    scroller.forceFinished(true)
-                    panX = 0f
+                if (value) {
                     panY = 0f
-                    clampPan()
-                    invalidate()
+                } else {
+                    jumpToPage(currentSinglePage)
                 }
+                onZoomChanged?.invoke(1f)
+                onPageChanged?.invoke(currentSinglePage)
+                invalidate()
             }
         }
 
     var darkInvert: Boolean = false
-        set(value) { if (field != value) { field = value; invalidate() } }
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
 
-    var drawEnabled: Boolean = false
-    var isHighlighterTool: Boolean = true
-    var isEraserTool: Boolean = false
-    var activeColorArgb: Int = 0xFFFFD60A.toInt()
-    var activeStrokeWidth: Float = 26f
-
-    var highlightPageIdx: Int = -1
-    var highlightRect: RectF? = null
-
-    var onStrokeAdded: ((Int, LiteStroke) -> Unit)? = null
-    var onStrokeErased: ((Int, List<LiteStroke>) -> Unit)? = null
-    var onActivePageChanged: ((Int) -> Unit)? = null
-    var onScrollFractionChanged: ((Float) -> Unit)? = null
+    var onPageChanged: ((Int) -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null
-    var onSingleTap: (() -> Unit)? = null
-    var onUserScrolled: (() -> Unit)? = null
+    var onStrokeAdded: ((LiteStroke) -> Unit)? = null
+    var onStrokeErased: ((Int) -> Unit)? = null
+    var onToggleChrome: (() -> Unit)? = null
+    var onScrollActive: (() -> Unit)? = null
+
+    private var strokes: List<LiteStroke> = emptyList()
+    private val activePts = ArrayList<Pair<Float, Float>>()
+    private var activeStrokePage = -1
+
+    private var highlightPage: Int = -1
+    private var highlightRectNorm: RectF? = null
 
     private var zoomFactor = 1f
     private var panX = 0f
     private var panY = 0f
-    private var lastPanX = 0f
-    private var lastPanY = 0f
-    private var downX = 0f
-    private var downY = 0f
-    private var isPanning = false
-    private var isFingerScrolling = false
-
+    private var currentSinglePage = 0
     private var lastReportedPage = -1
-    private var lastReportedFrac = -1f
+    private var swipeOffsetX = 0f
 
-    private val scroller = OverScroller(context).apply {
-        setFriction(ViewConfiguration.getScrollFriction() * 0.78f)
+    // Cold-open layout race fix: defer jump until View has valid dimensions & pageRatios
+    private var pendingJumpPage: Int? = null
+    private var pendingJumpRect: RectF? = null
+
+    private var insetTopPx = 0f
+    private var insetBottomPx = 0f
+
+    private val density = resources.displayMetrics.density
+    private val pageGapDoc = 14f
+    private val marginPx = 10f * density
+    private val swipeThresholdPx = 48f * density
+
+    private val scroller = OverScroller(context)
+
+    private val bgLight = Color.parseColor("#EFEFF4")
+    private val bgDark = Color.parseColor("#11110F")
+
+    private val paperPaintLight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F8F8FA")
+        style = Paint.Style.FILL
     }
-    private var velocityTracker: VelocityTracker? = null
-    private val pageGapV = 20f
-
-    private var cachedHeights = FloatArray(0)
-    private var cachedTops = FloatArray(0)
-    private var cachedContentH = 1414f
-
-    private val activePoints = mutableListOf<PointF>()
-    private val activePath = Path()
-    private var activeDrawPage = 0
-
-    // Pre-allocated drawing objects for zero-GC 120Hz scrolling
-    private val pageRect = RectF()
-    private val searchRect = RectF()
-    private val reusablePath = Path()
-
-    // Ergonomic Night Mode: matte charcoal (#11110F) background + warm off-white (#E0DACC) text
-    private val invertPaint = Paint().apply {
-        colorFilter = ColorMatrixColorFilter(
+    private val paperPaintDark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#18181B")
+        style = Paint.Style.FILL
+    }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x16000000
+        style = Paint.Style.FILL
+    }
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val invertBmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        // Warm ergonomic AMOLED night inversion (#11110F charcoal background + #E0DACC warm off-white ink)
+        val cm = ColorMatrix(
             floatArrayOf(
-                -0.81f, 0f, 0f, 0f, 224f,
-                0f, -0.79f, 0f, 0f, 218f,
-                0f, 0f, -0.74f, 0f, 204f,
+                -0.84f, 0f, 0f, 0f, 224f,
+                0f, -0.82f, 0f, 0f, 218f,
+                0f, 0f, -0.78f, 0f, 204f,
                 0f, 0f, 0f, 1f, 0f
             )
         )
+        colorFilter = ColorMatrixColorFilter(cm)
     }
-    private val paperPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF4F4F5.toInt() }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val searchFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x55FF9F0A }
-    private val searchBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFF9F0A.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+    private val highlightFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66FACC15
+        style = Paint.Style.FILL
     }
-    private val pageNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF71717A.toInt(); textSize = 24f }
+    private val highlightBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFEAB308.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f * density
+    }
+    private val reusablePath = Path()
+    private val dstRect = RectF()
+    private val hiRect = RectF()
 
-    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            val prev = zoomFactor
-            val next = (zoomFactor * detector.scaleFactor).coerceIn(0.85f, 4.5f)
-            if (next != prev) {
-                val r = next / prev
-                panX = detector.focusX - (detector.focusX - panX) * r
-                panY = detector.focusY - (detector.focusY - panY) * r
-                zoomFactor = next
-                clampPan()
-                onZoomChanged?.invoke(zoomFactor)
-                invalidate()
-            }
-            return true
-        }
-    })
-
-    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            if (!drawEnabled) {
-                onSingleTap?.invoke()
-                return true
-            }
-            return false
-        }
-
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            if (drawEnabled) return false
-            val target = if (zoomFactor > 1.3f) 1f else 2.2f
-            val r = target / zoomFactor
-            panX = e.x - (e.x - panX) * r
-            panY = e.y - (e.y - panY) * r
-            zoomFactor = target
-            if (target == 1f) panX = 0f
+    init {
+        isClickable = true
+        isFocusable = true
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val sys = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
+            insetTopPx = sys.top.toFloat()
+            insetBottomPx = sys.bottom.toFloat()
             clampPan()
-            onZoomChanged?.invoke(zoomFactor)
             invalidate()
-            return true
+            insets
         }
-    })
-
-    private fun rebuildMetrics() {
-        val n = pageCount
-        val hArr = FloatArray(n)
-        val tArr = FloatArray(n)
-        var y = 12f
-        for (i in 0 until n) {
-            tArr[i] = y
-            val ratio = pageRatios.getOrElse(i) { 1f / 1.414f }.coerceIn(0.3f, 3f)
-            val h = 1000f / ratio
-            hArr[i] = h
-            y += h + pageGapV
-        }
-        cachedHeights = hArr
-        cachedTops = tArr
-        cachedContentH = if (n == 0) 1414f else (y - pageGapV - 12f)
     }
 
-    private fun baseScale(): Float = if (width > 0) (width - 20f).coerceAtLeast(100f) / 1000f else 1f
+    private fun safeTop(): Float = max(insetTopPx, 24f * density) + 8f * density
+    private fun safeBot(): Float = max(insetBottomPx, 20f * density) + 12f * density
+    private fun safeH(): Float = max(1f, height.toFloat() - safeTop() - safeBot())
+
+    private fun baseScale(): Float {
+        if (width <= 0) return 1f
+        return ((width - marginPx * 2f).coerceAtLeast(100f)) / 1000f
+    }
+
     private fun totalScale(): Float = baseScale() * zoomFactor
-    private fun leftMargin(): Float = 10f
+    private fun leftMargin(): Float = marginPx
 
-    private fun currentContentDocHeight(): Float =
-        if (singlePageMode && currentSinglePage in cachedHeights.indices) {
-            cachedHeights[currentSinglePage]
-        } else {
-            cachedContentH
+    private fun ratioAt(i: Int): Float = pageRatios.getOrNull(i)?.coerceIn(0.35f, 3.5f) ?: 1.414f
+    private fun pageDocHeight(i: Int): Float = 1000f * ratioAt(i)
+
+    private fun pageTopDoc(index: Int): Float {
+        var y = 0f
+        for (i in 0 until index.coerceIn(0, pageCount)) {
+            y += pageDocHeight(i) + pageGapDoc
         }
-
-    private fun minPanX(): Float {
-        val s = totalScale()
-        val docW = 1000f * s + leftMargin() * 2f * zoomFactor
-        return (width - docW).coerceAtMost(0f)
+        return y
     }
 
-    /**
-     * Vertical bounds with automatic screen centering for single-page mode
-     * and short (few-page) PDFs whose rendered height fits inside the viewport.
-     */
-    private fun panYBounds(): Pair<Float, Float> {
-        if (height <= 0) return 0f to 0f
-        val s = totalScale()
-        val scaledH = currentContentDocHeight() * s
-        val topPad = 24f
-        val botPad = 48f
-        if (scaledH + topPad + botPad <= height) {
-            val centered = (height - scaledH) / 2f - 12f * s
-            return centered to centered
+    private fun totalDocHeight(): Float {
+        if (pageCount <= 0) return 0f
+        var y = 0f
+        for (i in 0 until pageCount) {
+            y += pageDocHeight(i)
+            if (i < pageCount - 1) y += pageGapDoc
         }
-        val maxY = topPad - 12f * s
-        val minY = height - (12f * s + scaledH) - botPad
-        return minY to maxY
+        return y
+    }
+
+    private fun panXBounds(): Pair<Float, Float> {
+        if (width <= 0) return 0f to 0f
+        val pageWScaled = 1000f * totalScale()
+        val l = leftMargin()
+        return if (pageWScaled + 2f * l <= width.toFloat()) {
+            val centered = (width.toFloat() - pageWScaled) / 2f - l
+            centered to centered
+        } else {
+            (width.toFloat() - pageWScaled - 2f * l) to 0f
+        }
+    }
+
+    private fun panYBounds(): Pair<Float, Float> {
+        if (height <= 0 || pageCount <= 0) return 0f to 0f
+        val s = totalScale()
+        val contentH = if (singlePageMode) {
+            pageDocHeight(currentSinglePage.coerceIn(0, pageCount - 1)) * s
+        } else {
+            totalDocHeight() * s
+        }
+        val topPad = safeTop()
+        val availH = safeH()
+        return if (contentH <= availH) {
+            // Center single-page & short PDFs cleanly inside safe viewport
+            val centered = topPad + (availH - contentH) / 2f
+            centered to centered
+        } else {
+            val minY = height.toFloat() - safeBot() - contentH
+            val maxY = topPad
+            minY to maxY
+        }
     }
 
     private fun clampPan() {
         if (width <= 0 || height <= 0) return
-        val s = totalScale()
-        val contentW = 1000f * s
-        panX = if (contentW <= width - 20f) (width - contentW) / 2f - leftMargin() else panX.coerceIn(minPanX(), 0f)
+        val (minX, maxX) = panXBounds()
         val (minY, maxY) = panYBounds()
+        panX = panX.coerceIn(minX, maxX)
         panY = panY.coerceIn(minY, maxY)
     }
 
-    private fun notifyScroll(fromUser: Boolean) {
-        val (minY, maxY) = panYBounds()
-        val span = maxY - minY
-        val frac = if (span > 1f) ((maxY - panY) / span).coerceIn(0f, 1f) else 0f
-        if (abs(frac - lastReportedFrac) > 0.0005f) {
-            lastReportedFrac = frac
-            onScrollFractionChanged?.invoke(frac)
-        }
-        if (fromUser && span > 1f) {
-            onUserScrolled?.invoke()
-        }
-        if (!singlePageMode && cachedTops.isNotEmpty()) {
-            val docY = screenToDocY(height * 0.4f)
-            val (p, _) = findPageAtDocY(docY)
-            if (p != lastReportedPage) {
-                lastReportedPage = p
-                onActivePageChanged?.invoke(p)
-            }
-        }
-    }
-
-    fun setScrollFraction(frac: Float) {
+    fun resetForDocument(newPath: String, initialPage: Int) {
         scroller.forceFinished(true)
-        val (minY, maxY) = panYBounds()
-        val span = maxY - minY
-        if (span > 1f) {
-            panY = maxY - span * frac.coerceIn(0f, 1f)
-        }
-        clampPan()
-        notifyScroll(fromUser = true)
+        pdfPath = newPath
+        zoomFactor = 1f
+        panX = 0f
+        panY = 0f
+        swipeOffsetX = 0f
+        currentSinglePage = initialPage.coerceAtLeast(0)
+        lastReportedPage = -1
+        highlightPage = -1
+        highlightRectNorm = null
+        activePts.clear()
+        activeStrokePage = -1
+        pendingJumpPage = initialPage.coerceAtLeast(0)
+        pendingJumpRect = null
+        onZoomChanged?.invoke(1f)
         invalidate()
     }
 
-    fun jumpToPage(pageIdx: Int, rect: RectF?) {
-        scroller.forceFinished(true)
-        val safeIdx = pageIdx.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-        highlightPageIdx = if (rect != null) safeIdx else -1
-        highlightRect = rect
-        if (singlePageMode) {
-            currentSinglePage = safeIdx
-            panY = 0f
-        } else if (safeIdx in cachedTops.indices) {
-            val docY = cachedTops[safeIdx] + (rect?.centerY() ?: 0f)
-            panY = if (rect != null) {
-                -(docY * totalScale() - height * 0.3f)
-            } else {
-                -(docY * totalScale()) + 24f
-            }
-        }
-        clampPan()
-        lastReportedPage = safeIdx
-        onActivePageChanged?.invoke(safeIdx)
-        val (minY, maxY) = panYBounds()
-        val span = maxY - minY
-        val frac = if (span > 1f) ((maxY - panY) / span).coerceIn(0f, 1f) else 0f
-        lastReportedFrac = frac
-        onScrollFractionChanged?.invoke(frac)
+    fun setStrokes(list: List<LiteStroke>) {
+        strokes = list
         invalidate()
+    }
+
+    fun clearHighlight() {
+        if (highlightPage != -1 || highlightRectNorm != null) {
+            highlightPage = -1
+            highlightRectNorm = null
+            invalidate()
+        }
     }
 
     fun resetZoom() {
         scroller.forceFinished(true)
-        zoomFactor = 1f; panX = 0f; clampPan()
-        onZoomChanged?.invoke(1f); invalidate()
+        zoomFactor = 1f
+        panX = 0f
+        clampPan()
+        onZoomChanged?.invoke(1f)
+        invalidate()
     }
+
+    fun scrollToFraction(fraction: Float) {
+        if (pageCount <= 0 || width <= 0 || height <= 0) return
+        scroller.forceFinished(true)
+        val f = fraction.coerceIn(0f, 1f)
+        if (singlePageMode) {
+            val idx = (f * (pageCount - 1)).toInt().coerceIn(0, pageCount - 1)
+            if (idx != currentSinglePage) {
+                currentSinglePage = idx
+                clampPan()
+                reportPageIfChanged()
+                invalidate()
+            }
+        } else {
+            val (minY, maxY) = panYBounds()
+            panY = maxY + (minY - maxY) * f
+            clampPan()
+            reportPageIfChanged()
+            invalidate()
+        }
+    }
+
+    fun jumpToPage(pageIdx: Int, highlightRect: RectF? = null) {
+        val target = pageIdx.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+        if (width <= 0 || height <= 0 || pageCount <= 0 || pageRatios.isEmpty()) {
+            pendingJumpPage = target
+            pendingJumpRect = highlightRect
+            return
+        }
+        scroller.forceFinished(true)
+        pendingJumpPage = null
+        pendingJumpRect = null
+
+        if (highlightRect != null) {
+            highlightPage = target
+            highlightRectNorm = RectF(highlightRect)
+        }
+        if (singlePageMode) {
+            currentSinglePage = target
+            swipeOffsetX = 0f
+            clampPan()
+        } else {
+            val s = totalScale()
+            val topY = pageTopDoc(target) * s
+            panY = if (highlightRect != null) {
+                val rectCenterDoc = pageTopDoc(target) + highlightRect.centerY() * pageDocHeight(target)
+                (height / 2f) - rectCenterDoc * s
+            } else {
+                safeTop() - topY
+            }
+            clampPan()
+        }
+        reportPageIfChanged()
+        invalidate()
+    }
+
+    private fun consumePendingJumpIfReady() {
+        val p = pendingJumpPage ?: return
+        if (width > 0 && height > 0 && pageCount > 0 && pageRatios.isNotEmpty()) {
+            val r = pendingJumpRect
+            pendingJumpPage = null
+            pendingJumpRect = null
+            jumpToPage(p, r)
+        }
+    }
+
+    fun notifyMetaReady() {
+        consumePendingJumpIfReady()
+        clampPan()
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            consumePendingJumpIfReady()
+            clampPan()
+            invalidate()
+        }
+    }
+
+    private fun computeCurrentPageIndex(): Int {
+        if (pageCount <= 0) return 0
+        if (singlePageMode) return currentSinglePage.coerceIn(0, pageCount - 1)
+        val s = totalScale()
+        val midDocY = ((height / 2f) - panY) / s
+        var acc = 0f
+        for (i in 0 until pageCount) {
+            val h = pageDocHeight(i)
+            if (midDocY <= acc + h + pageGapDoc / 2f) return i
+            acc += h + pageGapDoc
+        }
+        return pageCount - 1
+    }
+
+    private fun reportPageIfChanged() {
+        val idx = computeCurrentPageIndex()
+        if (idx != lastReportedPage) {
+            lastReportedPage = idx
+            onPageChanged?.invoke(idx)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Drawing
+    // -------------------------------------------------------------------------
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawColor(if (darkInvert) bgDark else bgLight)
+        if (pageCount <= 0 || width <= 0 || height <= 0) return
+
+        consumePendingJumpIfReady()
+        val s = totalScale()
+        val pageW = 1000f * s
+        val l = leftMargin()
+        val activeBmpPaint = if (darkInvert) invertBmpPaint else bmpPaint
+        val activePaperPaint = if (darkInvert) paperPaintDark else paperPaintLight
+
+        canvas.save()
+        canvas.translate(l + panX + if (singlePageMode) swipeOffsetX else 0f, panY)
+
+        if (singlePageMode) {
+            val idx = currentSinglePage.coerceIn(0, pageCount - 1)
+            val pageH = pageDocHeight(idx) * s
+            drawSinglePage(canvas, idx, 0f, pageW, pageH, activePaperPaint, activeBmpPaint)
+        } else {
+            var yDoc = 0f
+            for (i in 0 until pageCount) {
+                val hDoc = pageDocHeight(i)
+                val topPx = yDoc * s
+                val botPx = (yDoc + hDoc) * s
+                if (botPx + panY >= -200f && topPx + panY <= height + 200f) {
+                    drawSinglePage(canvas, i, topPx, pageW, hDoc * s, activePaperPaint, activeBmpPaint)
+                }
+                yDoc += hDoc + pageGapDoc
+            }
+        }
+        canvas.restore()
+    }
+
+    private fun drawSinglePage(
+        canvas: Canvas,
+        pageIdx: Int,
+        topPx: Float,
+        pageW: Float,
+        pageH: Float,
+        paperPaint: Paint,
+        activeBmpPaint: Paint
+    ) {
+        dstRect.set(0f, topPx, pageW, topPx + pageH)
+        if (!darkInvert) {
+            canvas.drawRect(2f, topPx + 3f, pageW + 2f, topPx + pageH + 4f, shadowPaint)
+        }
+        canvas.drawRect(dstRect, paperPaint)
+
+        val bmp = PdfLiteEngine.getCachedPageBitmap(pdfPath, pageIdx)
+        if (bmp != null && !bmp.isRecycled) {
+            canvas.drawBitmap(bmp, null, dstRect, activeBmpPaint)
+        }
+
+        // Draw search / OCR highlight rectangle
+        if (pageIdx == highlightPage && highlightRectNorm != null) {
+            val r = highlightRectNorm!!
+            hiRect.set(
+                r.left * pageW,
+                topPx + r.top * pageH,
+                r.right * pageW,
+                topPx + r.bottom * pageH
+            )
+            canvas.drawRoundRect(hiRect, 6f, 6f, highlightFillPaint)
+            canvas.drawRoundRect(hiRect, 6f, 6f, highlightBorderPaint)
+        }
+
+        // Draw saved strokes (finger or stylus)
+        for (st in strokes) {
+            if (st.pageIndex == pageIdx && st.points.size >= 2) {
+                drawStrokePath(canvas, st.points, st.colorInt, st.strokeWidthNorm * pageW, topPx, pageW, pageH)
+            }
+        }
+
+        // Draw live in-progress stroke
+        if (activeStrokePage == pageIdx && activePts.size >= 2) {
+            drawStrokePath(canvas, activePts, penColor, penWidthNorm * pageW, topPx, pageW, pageH)
+        }
+    }
+
+    private fun drawStrokePath(
+        canvas: Canvas,
+        pts: List<Pair<Float, Float>>,
+        colorInt: Int,
+        widthPx: Float,
+        topPx: Float,
+        pageW: Float,
+        pageH: Float
+    ) {
+        reusablePath.reset()
+        reusablePath.moveTo(pts[0].first * pageW, topPx + pts[0].second * pageH)
+        for (k in 1 until pts.size) {
+            reusablePath.lineTo(pts[k].first * pageW, topPx + pts[k].second * pageH)
+        }
+        strokePaint.color = colorInt
+        strokePaint.strokeWidth = widthPx.coerceAtLeast(3f)
+        canvas.drawPath(reusablePath, strokePaint)
+    }
+
+    // -------------------------------------------------------------------------
+    // Gestures, 120Hz Smooth Fling, Pinch Zoom, Double-Tap & Finger Markup
+    // -------------------------------------------------------------------------
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                scroller.forceFinished(true)
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val prevZoom = zoomFactor
+                val newZoom = (zoomFactor * detector.scaleFactor).coerceIn(1f, 5f)
+                if (newZoom != prevZoom) {
+                    val ratio = newZoom / prevZoom
+                    val fx = detector.focusX - leftMargin()
+                    val fy = detector.focusY
+                    panX = fx - (fx - panX) * ratio
+                    panY = fy - (fy - panY) * ratio
+                    zoomFactor = newZoom
+                    clampPan()
+                    onZoomChanged?.invoke(zoomFactor)
+                    invalidate()
+                }
+                return true
+            }
+        }
+    )
+
+    private val gestureDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                scroller.forceFinished(true)
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (!drawEnabled) {
+                    onToggleChrome?.invoke()
+                }
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (drawEnabled) return false
+                scroller.forceFinished(true)
+                val targetZoom = if (zoomFactor > 1.25f) 1f else 2.4f
+                val ratio = targetZoom / zoomFactor
+                val fx = e.x - leftMargin()
+                val fy = e.y
+                panX = fx - (fx - panX) * ratio
+                panY = fy - (fy - panY) * ratio
+                zoomFactor = targetZoom
+                clampPan()
+                onZoomChanged?.invoke(zoomFactor)
+                invalidate()
+                return true
+            }
+
+            override fun onScroll(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                distanceX: Float,
+                distanceY: Float
+            ): Boolean {
+                if (drawEnabled && e2.pointerCount == 1) return false
+                onScrollActive?.invoke()
+                if (singlePageMode && zoomFactor <= 1.05f && abs(distanceX) > abs(distanceY) * 0.85f) {
+                    val atFirst = currentSinglePage == 0
+                    val atLast = currentSinglePage >= pageCount - 1
+                    val resisting = (atFirst && swipeOffsetX - distanceX > 0f) ||
+                        (atLast && swipeOffsetX - distanceX < 0f)
+                    val factor = if (resisting) 0.35f else 1f
+                    swipeOffsetX -= distanceX * factor
+                    invalidate()
+                    return true
+                }
+                panX -= distanceX
+                panY -= distanceY
+                clampPan()
+                reportPageIfChanged()
+                invalidate()
+                return true
+            }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                if (drawEnabled) return false
+                if (singlePageMode && zoomFactor <= 1.05f) {
+                    return false
+                }
+                val (minX, maxX) = panXBounds()
+                val (minY, maxY) = panYBounds()
+                scroller.fling(
+                    panX.toInt(),
+                    panY.toInt(),
+                    velocityX.toInt(),
+                    velocityY.toInt(),
+                    minX.toInt(),
+                    maxX.toInt(),
+                    minY.toInt(),
+                    maxY.toInt()
+                )
+                postInvalidateOnAnimation()
+                return true
+            }
+        }
+    )
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             panX = scroller.currX.toFloat()
             panY = scroller.currY.toFloat()
             clampPan()
-            notifyScroll(fromUser = true)
+            reportPageIfChanged()
             postInvalidateOnAnimation()
         }
     }
 
-    private fun screenToDocX(sx: Float): Float = (sx - leftMargin() - panX) / totalScale()
-    private fun screenToDocY(sy: Float): Float = (sy - panY) / totalScale()
+    private fun screenToPageNorm(sx: Float, sy: Float): Triple<Int, Float, Float>? {
+        val s = totalScale()
+        val pageW = 1000f * s
+        val localX = sx - leftMargin() - panX
+        if (localX < 0f || localX > pageW) return null
+        val normX = (localX / pageW).coerceIn(0f, 1f)
 
-    private fun findPageAtDocY(docY: Float): Pair<Int, Float> {
         if (singlePageMode) {
-            val h = cachedHeights.getOrElse(currentSinglePage) { 1414f }
-            return currentSinglePage to (docY - 12f).coerceIn(0f, h)
+            val idx = currentSinglePage.coerceIn(0, pageCount - 1)
+            val pageH = pageDocHeight(idx) * s
+            val localY = sy - panY
+            if (localY < 0f || localY > pageH) return null
+            return Triple(idx, normX, (localY / pageH).coerceIn(0f, 1f))
+        } else {
+            val docY = (sy - panY) / s
+            var acc = 0f
+            for (i in 0 until pageCount) {
+                val hDoc = pageDocHeight(i)
+                if (docY >= acc && docY <= acc + hDoc) {
+                    val normY = ((docY - acc) / hDoc).coerceIn(0f, 1f)
+                    return Triple(i, normX, normY)
+                }
+                acc += hDoc + pageGapDoc
+            }
+            return null
         }
-        val n = cachedHeights.size
-        if (n == 0) return 0 to docY.coerceAtLeast(0f)
-        var lo = 0; var hi = n - 1
-        while (lo < hi) {
-            val mid = (lo + hi + 1) ushr 1
-            if (cachedTops[mid] <= docY + pageGapV * 0.5f) lo = mid else hi = mid - 1
+    }
+
+    private fun tryEraseNear(pageIdx: Int, nx: Float, ny: Float) {
+        val threshold = 0.045f
+        for (i in strokes.indices.reversed()) {
+            val st = strokes[i]
+            if (st.pageIndex != pageIdx) continue
+            if (st.points.any { hypot(it.first - nx, it.second - ny) < threshold }) {
+                onStrokeErased?.invoke(i)
+                return
+            }
         }
-        return lo to (docY - cachedTops[lo]).coerceIn(0f, cachedHeights[lo])
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        gestureDetector.onTouchEvent(event)
-        if (event.pointerCount >= 2) {
-            scroller.forceFinished(true)
-            velocityTracker?.recycle(); velocityTracker = null
-            activePoints.clear(); activePath.reset()
-            isFingerScrolling = false
-            scaleDetector.onTouchEvent(event)
-            val cx = (event.getX(0) + event.getX(1)) / 2f
-            val cy = (event.getY(0) + event.getY(1)) / 2f
+        scaleDetector.onTouchEvent(event)
+        val isMulti = event.pointerCount > 1 || scaleDetector.isInProgress
+
+        // Finger & stylus markup when drawEnabled == true (single pointer)
+        if (drawEnabled && !isMulti) {
             when (event.actionMasked) {
-                MotionEvent.ACTION_POINTER_DOWN -> { isPanning = true; lastPanX = cx; lastPanY = cy }
-                MotionEvent.ACTION_MOVE -> if (isPanning) {
-                    panX += cx - lastPanX; panY += cy - lastPanY
-                    lastPanX = cx; lastPanY = cy
-                    clampPan(); notifyScroll(fromUser = true); invalidate()
-                }
-                MotionEvent.ACTION_POINTER_UP -> isPanning = false
-            }
-            return true
-        }
-        isPanning = false
-
-        val action = event.actionMasked
-        if (!drawEnabled) {
-            if (velocityTracker == null) velocityTracker = VelocityTracker.obtain()
-            velocityTracker?.addMovement(event)
-            when (action) {
                 MotionEvent.ACTION_DOWN -> {
-                    scroller.forceFinished(true)
-                    isFingerScrolling = true
-                    downX = event.x; downY = event.y
-                    lastPanX = event.x; lastPanY = event.y
-                }
-                MotionEvent.ACTION_MOVE -> if (isFingerScrolling) {
-                    if (zoomFactor > 1.01f) panX += event.x - lastPanX
-                    panY += event.y - lastPanY
-                    lastPanX = event.x; lastPanY = event.y
-                    clampPan(); notifyScroll(fromUser = true); invalidate()
-                }
-                MotionEvent.ACTION_UP -> {
-                    isFingerScrolling = false
-                    val dxTotal = event.x - downX
-                    val dyTotal = event.y - downY
-                    velocityTracker?.let { vt ->
-                        vt.computeCurrentVelocity(1000, 15000f)
-                        val vx = vt.xVelocity.toInt()
-                        val vy = vt.yVelocity.toInt()
-                        // In single-page mode at 1x zoom, horizontal swipe flips pages naturally
-                        if (singlePageMode && zoomFactor <= 1.03f && abs(dxTotal) > 90f && abs(dxTotal) > abs(dyTotal) * 1.4f) {
-                            val nextP = if (dxTotal < 0) (currentSinglePage + 1).coerceAtMost(pageCount - 1)
-                            else (currentSinglePage - 1).coerceAtLeast(0)
-                            if (nextP != currentSinglePage) {
-                                jumpToPage(nextP, null)
-                            }
+                    val hit = screenToPageNorm(event.x, event.y)
+                    if (hit != null) {
+                        if (isEraser) {
+                            tryEraseNear(hit.first, hit.second, hit.third)
                         } else {
-                            val (minY, maxY) = panYBounds()
-                            val fVx = if (zoomFactor > 1.01f) vx else 0
-                            val fVy = if (maxY - minY > 1f) vy else 0
-                            if (abs(fVy) > 100 || abs(fVx) > 100) {
-                                scroller.fling(
-                                    panX.toInt(), panY.toInt(),
-                                    fVx, fVy,
-                                    minPanX().toInt(), 0,
-                                    minY.toInt(), maxY.toInt()
-                                )
-                                postInvalidateOnAnimation()
-                            }
+                            activeStrokePage = hit.first
+                            activePts.clear()
+                            activePts.add(Pair(hit.second, hit.third))
                         }
-                        vt.recycle()
+                        invalidate()
+                        return true
                     }
-                    velocityTracker = null
                 }
-                MotionEvent.ACTION_CANCEL -> {
-                    isFingerScrolling = false
-                    velocityTracker?.recycle(); velocityTracker = null
+                MotionEvent.ACTION_MOVE -> {
+                    val hit = screenToPageNorm(event.x, event.y)
+                    if (hit != null) {
+                        if (isEraser) {
+                            tryEraseNear(hit.first, hit.second, hit.third)
+                        } else if (hit.first == activeStrokePage) {
+                            activePts.add(Pair(hit.second, hit.third))
+                        }
+                        invalidate()
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!isEraser && activeStrokePage >= 0 && activePts.size >= 2) {
+                        val completed = LiteStroke(
+                            pageIndex = activeStrokePage,
+                            isHighlighter = isHighlighter,
+                            colorInt = penColor,
+                            strokeWidthNorm = penWidthNorm,
+                            points = activePts.toList()
+                        )
+                        onStrokeAdded?.invoke(completed)
+                    }
+                    activePts.clear()
+                    activeStrokePage = -1
+                    invalidate()
+                    return true
                 }
             }
+        }
+
+        // Complete single-page horizontal swipe on finger lift
+        if (singlePageMode && !drawEnabled && zoomFactor <= 1.05f &&
+            (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) &&
+            abs(swipeOffsetX) > 1f
+        ) {
+            if (swipeOffsetX <= -swipeThresholdPx && currentSinglePage < pageCount - 1) {
+                currentSinglePage++
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                clampPan()
+                reportPageIfChanged()
+            } else if (swipeOffsetX >= swipeThresholdPx && currentSinglePage > 0) {
+                currentSinglePage--
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                clampPan()
+                reportPageIfChanged()
+            }
+            swipeOffsetX = 0f
+            invalidate()
             return true
         }
 
-        // Finger markup mode (only active when explicitly turned on from menu)
-        val docX = screenToDocX(event.x)
-        val docY = screenToDocY(event.y)
-        val (hitPage, localY) = findPageAtDocY(docY)
-
-        if (isEraserTool) {
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-                val cur = strokesByPage[hitPage].orEmpty()
-                val rem = cur.filterNot { st -> st.points.any { hypot(it.x - docX, it.y - localY) <= 32f } }
-                if (rem.size != cur.size) onStrokeErased?.invoke(hitPage, rem)
-            }
-            return true
-        }
-
-        when (action) {
-            MotionEvent.ACTION_DOWN -> {
-                activeDrawPage = hitPage
-                activePoints.clear()
-                activePoints.add(PointF(docX, localY))
-                activePath.reset()
-                activePath.moveTo(docX, localY)
-                invalidate()
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (activePoints.isEmpty()) return true
-                val topY = if (singlePageMode) 12f else cachedTops.getOrElse(activeDrawPage) { 12f }
-                val maxH = cachedHeights.getOrElse(activeDrawPage) { 1414f }
-                val cx = docX
-                val cy = (docY - topY).coerceIn(0f, maxH)
-                val last = activePoints.lastOrNull()
-                if (last == null || hypot(cx - last.x, cy - last.y) >= 1.5f) {
-                    activePoints.add(PointF(cx, cy))
-                    activePath.lineTo(cx, cy)
-                }
-                invalidate()
-            }
-            MotionEvent.ACTION_UP -> {
-                if (activePoints.size >= 2) {
-                    onStrokeAdded?.invoke(
-                        activeDrawPage,
-                        LiteStroke(activePoints.toList(), activeColorArgb, activeStrokeWidth, isHighlighterTool)
-                    )
-                }
-                activePoints.clear(); activePath.reset(); invalidate()
-            }
-        }
+        gestureDetector.onTouchEvent(event)
         return true
     }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        clampPan()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (pageCount <= 0) return
-        val s = totalScale()
-        val visTop = screenToDocY(0f) - 60f
-        val visBot = screenToDocY(height.toFloat()) + 60f
-
-        canvas.save()
-        canvas.translate(leftMargin() + panX, panY)
-        canvas.scale(s, s)
-
-        val startIdx: Int
-        val endIdx: Int
-        if (singlePageMode) {
-            val p = currentSinglePage.coerceIn(0, pageCount - 1)
-            startIdx = p
-            endIdx = p
-        } else if (cachedTops.isNotEmpty()) {
-            startIdx = findPageAtDocY(visTop).first.coerceIn(0, pageCount - 1)
-            endIdx = findPageAtDocY(visBot).first.coerceIn(startIdx, pageCount - 1)
-        } else {
-            startIdx = 0
-            endIdx = (pageCount - 1).coerceAtLeast(0)
-        }
-
-        for (i in startIdx..endIdx) {
-            val yOff = if (singlePageMode) 12f else cachedTops.getOrElse(i) { 12f }
-            val pageH = cachedHeights.getOrElse(i) { 1414f }
-            if (singlePageMode || (yOff + pageH >= visTop && yOff <= visBot)) {
-                canvas.save()
-                canvas.translate(0f, yOff)
-                canvas.clipRect(0f, 0f, 1000f, pageH)
-
-                pageRect.set(0f, 0f, 1000f, pageH)
-                val bmp = pageBitmaps.getOrNull(i)
-                if (bmp != null && !bmp.isRecycled) {
-                    canvas.drawBitmap(bmp, null, pageRect, if (darkInvert) invertPaint else null)
-                } else {
-                    canvas.drawRoundRect(pageRect, 10f, 10f, paperPaint)
-                }
-
-                strokesByPage[i]?.forEach { st ->
-                    if (st.points.size >= 2) {
-                        strokePaint.color = st.colorArgb
-                        strokePaint.alpha = if (st.isHighlighter) 110 else 255
-                        strokePaint.strokeWidth = st.width
-                        reusablePath.reset()
-                        reusablePath.moveTo(st.points[0].x, st.points[0].y)
-                        for (k in 1 until st.points.size) reusablePath.lineTo(st.points[k].x, st.points[k].y)
-                        canvas.drawPath(reusablePath, strokePaint)
-                    }
-                }
-
-                if (i == activeDrawPage && activePoints.size >= 2) {
-                    strokePaint.color = activeColorArgb
-                    strokePaint.alpha = if (isHighlighterTool) 110 else 255
-                    strokePaint.strokeWidth = activeStrokeWidth
-                    canvas.drawPath(activePath, strokePaint)
-                }
-
-                if (i == highlightPageIdx) {
-                    highlightRect?.let { hr ->
-                        searchRect.set(hr.left - 8f, hr.top - 8f, hr.right + 8f, hr.bottom + 8f)
-                        canvas.drawRoundRect(searchRect, 6f, 6f, searchFillPaint)
-                        canvas.drawRoundRect(searchRect, 6f, 6f, searchBorderPaint)
-                    }
-                }
-
-                canvas.drawText("${i + 1}", 952f, pageH - 16f, pageNumPaint)
-                canvas.restore()
-            }
-        }
-        canvas.restore()
-    }
-}
-
-@Composable
-fun PdfReaderCanvas(
-    pageCount: Int,
-    pageRatios: List<Float>,
-    pageBitmaps: List<Bitmap?>,
-    strokesByPage: Map<Int, List<LiteStroke>>,
-    singlePageMode: Boolean,
-    currentSinglePage: Int,
-    darkInvert: Boolean,
-    drawEnabled: Boolean,
-    isHighlighterTool: Boolean,
-    isEraserTool: Boolean,
-    activeColorArgb: Int,
-    activeStrokeWidth: Float,
-    jumpTrigger: Int,
-    jumpTargetPage: Int,
-    jumpTargetRect: RectF?,
-    scrollTrigger: Int,
-    targetScrollFraction: Float,
-    resetZoomTrigger: Int,
-    onStrokeAdded: (Int, LiteStroke) -> Unit,
-    onStrokeErased: (Int, List<LiteStroke>) -> Unit,
-    onActivePageChanged: (Int) -> Unit,
-    onScrollFractionChanged: (Float) -> Unit,
-    onZoomChanged: (Float) -> Unit,
-    onSingleTap: () -> Unit = {},
-    onUserScrolled: () -> Unit = {},
-    modifier: Modifier = Modifier
-) {
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            PdfReaderView(ctx).apply {
-                this.onStrokeAdded = onStrokeAdded
-                this.onStrokeErased = onStrokeErased
-                this.onActivePageChanged = onActivePageChanged
-                this.onScrollFractionChanged = onScrollFractionChanged
-                this.onZoomChanged = onZoomChanged
-                this.onSingleTap = onSingleTap
-                this.onUserScrolled = onUserScrolled
-            }
-        },
-        update = { view ->
-            view.pageCount = pageCount
-            view.pageRatios = pageRatios
-            view.pageBitmaps = pageBitmaps
-            view.strokesByPage = strokesByPage
-            view.singlePageMode = singlePageMode
-            view.currentSinglePage = currentSinglePage
-            view.darkInvert = darkInvert
-            view.drawEnabled = drawEnabled
-            view.isHighlighterTool = isHighlighterTool
-            view.isEraserTool = isEraserTool
-            view.activeColorArgb = activeColorArgb
-            view.activeStrokeWidth = activeStrokeWidth
-            view.onStrokeAdded = onStrokeAdded
-            view.onStrokeErased = onStrokeErased
-            view.onActivePageChanged = onActivePageChanged
-            view.onScrollFractionChanged = onScrollFractionChanged
-            view.onZoomChanged = onZoomChanged
-            view.onSingleTap = onSingleTap
-            view.onUserScrolled = onUserScrolled
-
-            val tags = (view.tag as? IntArray) ?: intArrayOf(0, 0, 0)
-            if (jumpTrigger > 0 && tags[0] != jumpTrigger) view.jumpToPage(jumpTargetPage, jumpTargetRect)
-            if (scrollTrigger > 0 && tags[1] != scrollTrigger) view.setScrollFraction(targetScrollFraction)
-            if (resetZoomTrigger > 0 && tags[2] != resetZoomTrigger) view.resetZoom()
-            view.tag = intArrayOf(jumpTrigger, scrollTrigger, resetZoomTrigger)
-        }
-    )
 }

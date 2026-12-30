@@ -1,3 +1,5 @@
-# Keep Android 15 PdfRenderer reflection methods intact
--keepclassmembers class android.graphics.pdf.PdfRenderer$Page { *; }
--keep class android.graphics.pdf.models.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.notdefterim.lite.** { *; }
+-dontwarn android.graphics.pdf.**
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**

@@ -4,28 +4,22 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Document page with folded corner -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M30,22 L64,22 L78,36 L78,86 Q78,88 76,88 L32,88 Q30,88 30,86 Z" />
+        android:pathData="M34,24 L62,24 L74,36 L74,84 L34,84 Z" />
     <path
-        android:fillColor="#CBD5E1"
-        android:pathData="M64,22 L64,36 L78,36 Z" />
-    <!-- Red PDF Ribbon -->
+        android:fillColor="#FADBD8"
+        android:pathData="M62,24 L62,36 L74,36 Z" />
     <path
-        android:fillColor="#DC2626"
-        android:pathData="M24,52 L84,52 Q86,52 86,54 L86,70 Q86,72 84,72 L24,72 Q22,72 22,70 L22,54 Q22,52 24,52 Z" />
-    <!-- Crisp geometric PDF letters -->
-    <!-- P -->
+        android:fillColor="#D93829"
+        android:pathData="M41,49 L67,49 L67,65 L41,65 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M34,57 L41,57 Q44,57 44,60.5 Q44,64 41,64 L37,64 L37,68 L34,68 Z M37,59.5 L37,61.5 L40.5,61.5 Q41.5,61.5 41.5,60.5 Q41.5,59.5 40.5,59.5 Z" />
-    <!-- D -->
+        android:pathData="M45,53 L49,53 C51,53 52,54 52,56 C52,58 51,59 49,59 L47,59 L47,62 L45,62 Z M47,55 L47,57 L49,57 C50,57 50,56.5 50,56 C50,55.5 50,55 49,55 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M48,57 L54,57 Q58,57 58,62.5 Q58,68 54,68 L48,68 Z M51,59.5 L51,65.5 L53.5,65.5 Q55.2,65.5 55.2,62.5 Q55.2,59.5 53.5,59.5 Z" />
-    <!-- F -->
+        android:pathData="M53.5,53 L56.5,53 C59,53 60.5,54.8 60.5,57.5 C60.5,60.2 59,62 56.5,62 L53.5,62 Z M55.5,55 L55.5,60 L56.5,60 C57.8,60 58.5,59 58.5,57.5 C58.5,56 57.8,55 56.5,55 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M62,57 L71,57 L71,59.5 L65,59.5 L65,61.5 L70,61.5 L70,64 L65,64 L65,68 L62,68 Z" />
+        android:pathData="M62,53 L66.5,53 L66.5,55 L64,55 L64,56.8 L66,56.8 L66,58.6 L64,58.6 L64,62 L62,62 Z" />
 </vector>

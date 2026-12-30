@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path name="exports" path="exports/" />
-    <files-path name="docs" path="." />
+    <files-path name="lite_pdfs" path="lite_pdfs/" />
+    <files-path name="exports" path="exports/" />
 </paths>
