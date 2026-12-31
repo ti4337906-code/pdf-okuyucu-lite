@@ -228,7 +228,8 @@ class MainActivity : ComponentActivity() {
 
     private fun handleViewIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
-            intent.data?.let { uri ->
+            val uri = intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            if (uri != null) {
                 incomingPdfUri.value = uri
                 incomingTrigger.intValue++
             }
@@ -272,21 +273,25 @@ private fun LiteAppRoot(
         refreshLibrary()
     }
 
-    // Handle external ACTION_VIEW PDF intent
-    LaunchedEffect(incomingUri, incomingSeq) {
+    // Handle external ACTION_VIEW PDF intent (keyed ONLY on incomingSeq so consuming URI never cancels import!)
+    LaunchedEffect(incomingSeq) {
+        if (incomingSeq == 0) return@LaunchedEffect
         val uri = incomingUri ?: return@LaunchedEffect
         onConsumedIncoming()
         isImporting = true
-        val imported = PdfLiteEngine.importPdfUri(context, uri)
-        isImporting = false
-        if (imported != null) {
-            val (path, title) = imported
-            val meta = PdfLiteEngine.getOrBuildMeta(context, path)
-            PdfLiteEngine.saveRecent(context, title, path, meta.pageCount)
-            refreshLibrary()
-            activeSession = ActivePdfSession(path, title, openedExternally = true)
-        } else {
-            Toast.makeText(context, "PDF açılamadı veya geçersiz dosya", Toast.LENGTH_LONG).show()
+        try {
+            val imported = PdfLiteEngine.importPdfUri(context, uri)
+            if (imported != null) {
+                val (path, title) = imported
+                val meta = PdfLiteEngine.getOrBuildMeta(context, path)
+                PdfLiteEngine.saveRecent(context, title, path, meta.pageCount)
+                refreshLibrary()
+                activeSession = ActivePdfSession(path, title, openedExternally = true)
+            } else {
+                Toast.makeText(context, "PDF açılamadı veya geçersiz dosya", Toast.LENGTH_LONG).show()
+            }
+        } finally {
+            isImporting = false
         }
     }
 
@@ -300,16 +305,19 @@ private fun LiteAppRoot(
                 onImportUri = { uri ->
                     scope.launch {
                         isImporting = true
-                        val imported = PdfLiteEngine.importPdfUri(context, uri)
-                        isImporting = false
-                        if (imported != null) {
-                            val (path, title) = imported
-                            val meta = PdfLiteEngine.getOrBuildMeta(context, path)
-                            PdfLiteEngine.saveRecent(context, title, path, meta.pageCount)
-                            refreshLibrary()
-                            activeSession = ActivePdfSession(path, title, openedExternally = false)
-                        } else {
-                            Toast.makeText(context, "PDF içe aktarılamadı (geçersiz başlık veya yetersiz alan)", Toast.LENGTH_LONG).show()
+                        try {
+                            val imported = PdfLiteEngine.importPdfUri(context, uri)
+                            if (imported != null) {
+                                val (path, title) = imported
+                                val meta = PdfLiteEngine.getOrBuildMeta(context, path)
+                                PdfLiteEngine.saveRecent(context, title, path, meta.pageCount)
+                                refreshLibrary()
+                                activeSession = ActivePdfSession(path, title, openedExternally = false)
+                            } else {
+                                Toast.makeText(context, "PDF içe aktarılamadı (geçersiz başlık veya yetersiz alan)", Toast.LENGTH_LONG).show()
+                            }
+                        } finally {
+                            isImporting = false
                         }
                     }
                 },

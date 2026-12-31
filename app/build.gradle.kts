@@ -5,7 +5,7 @@ plugins {
 }
 
 val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-val computedVersionCode = 10 + ciRunNumber
+val computedVersionCode = 11 + ciRunNumber
 val computedVersionName = "1.$computedVersionCode"
 
 android {

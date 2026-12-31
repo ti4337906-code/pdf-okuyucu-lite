@@ -489,7 +489,9 @@ object PdfLiteEngine {
             var headerChecked = false
             var headerValid = false
 
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            val rawStream = context.contentResolver.openInputStream(uri)
+                ?: context.contentResolver.openFileDescriptor(uri, "r")?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
+            rawStream?.use { input ->
                 FileOutputStream(tmpFile).use { output ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
@@ -499,8 +501,8 @@ object PdfLiteEngine {
                             headerChecked = true
                             val head = String(buf, 0, n.coerceAtMost(1024), Charsets.ISO_8859_1)
                             val idx = head.indexOf("%PDF-")
-                            headerValid = idx in 0..512 &&
-                                idx + 7 < head.length &&
+                            headerValid = idx in 0..1016 &&
+                                idx + 6 < head.length &&
                                 (head[idx + 5] == '1' || head[idx + 5] == '2') &&
                                 head[idx + 6] == '.'
                             if (!headerValid) return@withContext null
