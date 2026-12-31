@@ -74,6 +74,11 @@ class PdfReaderView(context: Context) : View(context) {
     private var strokes: List<LiteStroke> = emptyList()
     private val activePts = ArrayList<Pair<Float, Float>>()
     private var activeStrokePage = -1
+    private var multiTouchBlock = false
+    private var strokeDownTimeMs = 0L
+    private var strokeDownX = 0f
+    private var strokeDownY = 0f
+    private var strokeMovedPastSlop = false
 
     private var highlightPage: Int = -1
     private var highlightRectNorm: RectF? = null
@@ -452,8 +457,8 @@ class PdfReaderView(context: Context) : View(context) {
             }
         }
 
-        // Draw live in-progress stroke
-        if (activeStrokePage == pageIdx && activePts.size >= 2) {
+        // Draw live in-progress stroke (suppressed during pinch-zoom / multi-touch)
+        if (!multiTouchBlock && strokeMovedPastSlop && activeStrokePage == pageIdx && activePts.size >= 2) {
             drawStrokePath(canvas, activePts, penColor, penWidthNorm * pageW, topPx, pageW, pageH)
         }
     }
@@ -644,12 +649,39 @@ class PdfReaderView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
-        val isMulti = event.pointerCount > 1 || scaleDetector.isInProgress
+        val action = event.actionMasked
+        val isMultiNow = event.pointerCount > 1 || scaleDetector.isInProgress || action == MotionEvent.ACTION_POINTER_DOWN
 
-        // Finger & stylus markup when drawEnabled == true (single pointer)
-        if (drawEnabled && !isMulti) {
-            when (event.actionMasked) {
+        // Any second finger or pinch-zoom immediately aborts & blocks drawing until ALL fingers lift
+        if (isMultiNow) {
+            if (!multiTouchBlock || activePts.isNotEmpty() || activeStrokePage != -1) {
+                multiTouchBlock = true
+                activePts.clear()
+                activeStrokePage = -1
+                strokeMovedPastSlop = false
+                invalidate()
+            }
+        }
+
+        if (drawEnabled) {
+            if (multiTouchBlock) {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    multiTouchBlock = false
+                    activePts.clear()
+                    activeStrokePage = -1
+                    strokeMovedPastSlop = false
+                    invalidate()
+                }
+                gestureDetector.onTouchEvent(event)
+                return true
+            }
+
+            when (action) {
                 MotionEvent.ACTION_DOWN -> {
+                    strokeDownTimeMs = event.eventTime
+                    strokeDownX = event.x
+                    strokeDownY = event.y
+                    strokeMovedPastSlop = false
                     val hit = screenToPageNorm(event.x, event.y)
                     if (hit != null) {
                         if (isEraser) {
@@ -664,19 +696,24 @@ class PdfReaderView(context: Context) : View(context) {
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dist = hypot(event.x - strokeDownX, event.y - strokeDownY)
+                    val elapsed = event.eventTime - strokeDownTimeMs
+                    if (!strokeMovedPastSlop && dist >= 6f * density && elapsed >= 45L) {
+                        strokeMovedPastSlop = true
+                    }
                     val hit = screenToPageNorm(event.x, event.y)
                     if (hit != null) {
                         if (isEraser) {
-                            tryEraseNear(hit.first, hit.second, hit.third)
+                            if (strokeMovedPastSlop) tryEraseNear(hit.first, hit.second, hit.third)
                         } else if (hit.first == activeStrokePage) {
                             activePts.add(Pair(hit.second, hit.third))
                         }
-                        invalidate()
+                        if (strokeMovedPastSlop) invalidate()
                         return true
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!isEraser && activeStrokePage >= 0 && activePts.size >= 2) {
+                MotionEvent.ACTION_UP -> {
+                    if (!isEraser && strokeMovedPastSlop && activeStrokePage >= 0 && activePts.size >= 2) {
                         val completed = LiteStroke(
                             pageIndex = activeStrokePage,
                             isHighlighter = isHighlighter,
@@ -688,6 +725,14 @@ class PdfReaderView(context: Context) : View(context) {
                     }
                     activePts.clear()
                     activeStrokePage = -1
+                    strokeMovedPastSlop = false
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    activePts.clear()
+                    activeStrokePage = -1
+                    strokeMovedPastSlop = false
                     invalidate()
                     return true
                 }
