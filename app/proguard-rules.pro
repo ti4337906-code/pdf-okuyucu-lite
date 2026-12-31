@@ -1,5 +1,10 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep class com.notdefterim.lite.** { *; }
+-keep class com.tom_roush.pdfbox.** { *; }
+-keep class com.artifex.mupdf.** { *; }
 -dontwarn android.graphics.pdf.**
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
+-dontwarn com.tom_roush.pdfbox.**
+-dontwarn com.artifex.mupdf.**
+-dontwarn org.bouncycastle.**

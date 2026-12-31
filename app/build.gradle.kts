@@ -5,7 +5,7 @@ plugins {
 }
 
 val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
-val computedVersionCode = 11 + ciRunNumber
+val computedVersionCode = 13 + ciRunNumber
 val computedVersionName = "1.$computedVersionCode"
 
 android {
@@ -79,4 +79,6 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("com.artifex.mupdf:fitz:1.26.11")
 }

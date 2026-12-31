@@ -30,6 +30,22 @@ import androidx.core.content.FileProvider
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
+import com.tom_roush.pdfbox.multipdf.Splitter
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import com.artifex.mupdf.fitz.Document as FitzDocument
+import com.artifex.mupdf.fitz.PDFDocument as FitzPdfDocument
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSStream
+import com.tom_roush.pdfbox.pdmodel.PDResources
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -107,6 +123,24 @@ data class VlmExportResult(
 )
 
 enum class SortMode { RECENT, SIZE, ALPHA }
+
+enum class CompressLevel(val label: String, val maxDimPx: Int, val jpegQuality: Int) {
+    HIGH_QUALITY("Yüksek Kalite", 2200, 82),
+    BALANCED("Dengeli (Önerilen)", 1550, 66),
+    AGGRESSIVE("Agresif (Max)", 1100, 48)
+}
+
+data class CompressResult(
+    val uri: Uri,
+    val originalBytes: Long,
+    val compressedBytes: Long,
+    val usedMuPdfEngine: Boolean
+) {
+    val savedPercent: Int
+        get() = if (originalBytes > 0L) {
+            (((originalBytes - compressedBytes) * 100L) / originalBytes).toInt().coerceIn(0, 99)
+        } else 0
+}
 
 object PdfLiteEngine {
     private const val PREFS_NAME = "lite_prefs"
@@ -1335,10 +1369,18 @@ object PdfLiteEngine {
     // -------------------------------------------------------------------------
     // Split, Merge, Share, Print (Memory-Safe & Cancellation-Safe)
     // -------------------------------------------------------------------------
-    private fun exportResolutionForPages(totalPages: Int): Int = when {
-        totalPages > 120 -> 720
-        totalPages > 40 -> 900
-        else -> 1080
+    @Volatile
+    private var pdfBoxInitialized = false
+
+    private fun ensurePdfBox(context: Context) {
+        if (!pdfBoxInitialized) {
+            synchronized(this) {
+                if (!pdfBoxInitialized) {
+                    PDFBoxResourceLoader.init(context.applicationContext)
+                    pdfBoxInitialized = true
+                }
+            }
+        }
     }
 
     private fun savePdfToDownloads(context: Context, displayName: String, writer: (FileOutputStream) -> Unit): Uri? {
@@ -1379,6 +1421,7 @@ object PdfLiteEngine {
         }
     }
 
+    // 100% Lossless Vector PDF Split (ZERO bitmap rasterization -> strictly smaller file size!)
     suspend fun splitPdfPages(
         context: Context,
         pdfPath: String,
@@ -1389,105 +1432,318 @@ object PdfLiteEngine {
     ): Uri? = withContext(Dispatchers.IO) {
         val src = File(pdfPath)
         if (!src.exists()) return@withContext null
-        val doc = PdfDocument()
-        try {
-            ParcelFileDescriptor.open(src, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    val s = (startPage1Based - 1).coerceIn(0, renderer.pageCount - 1)
-                    val e = (endPage1Based - 1).coerceIn(s, renderer.pageCount - 1)
-                    val total = (e - s) + 1
-                    val targetW = exportResolutionForPages(total)
+        ensurePdfBox(context)
 
-                    for (i in s..e) {
-                        coroutineContext.ensureActive()
-                        renderer.openPage(i).use { page ->
-                            val aspect = (page.height.toFloat() / page.width.coerceAtLeast(1).toFloat())
-                                .coerceIn(0.35f, 3.5f)
-                            val w = targetW
-                            val h = (w * aspect).roundToInt().coerceIn(1, MAX_BITMAP_DIM)
-                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            try {
-                                bmp.eraseColor(Color.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                val pageInfo = PdfDocument.PageInfo.Builder(w, h, (i - s) + 1).create()
-                                val outPage = doc.startPage(pageInfo)
-                                outPage.canvas.drawBitmap(bmp, 0f, 0f, null)
-                                doc.finishPage(outPage)
-                            } finally {
-                                bmp.recycle()
-                            }
-                        }
-                        onProgress((i - s) + 1, total)
-                    }
-                }
+        var srcDoc: PDDocument? = null
+        var splitDocs: List<PDDocument> = emptyList()
+        try {
+            srcDoc = PDDocument.load(src, MemoryUsageSetting.setupTempFileOnly())
+            val pageCount = srcDoc.numberOfPages
+            if (pageCount <= 0) return@withContext null
+
+            val s = startPage1Based.coerceIn(1, pageCount)
+            val e = endPage1Based.coerceIn(s, pageCount)
+            val total = (e - s) + 1
+            onProgress(0, total)
+            coroutineContext.ensureActive()
+
+            val splitter = Splitter().apply {
+                setStartPage(s)
+                setEndPage(e)
+                setSplitAtPage(total)
             }
-            savePdfToDownloads(context, outputName) { fos -> doc.writeTo(fos) }
+            splitDocs = splitter.split(srcDoc)
+            val outDoc = splitDocs.firstOrNull() ?: return@withContext null
+            onProgress(total, total)
+
+            savePdfToDownloads(context, outputName) { fos ->
+                outDoc.save(fos)
+                fos.flush()
+            }
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { doc.close() }
+            for (d in splitDocs) runCatching { d.close() }
+            runCatching { srcDoc?.close() }
         }
     }
 
+    // 100% Lossless Vector PDF Merge (preserves original text, vectors, OCR layers & size!)
     suspend fun mergePdfs(
         context: Context,
         pdfPaths: List<String>,
         outputName: String,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Uri? = withContext(Dispatchers.IO) {
-        if (pdfPaths.size < 2) return@withContext null
-        var totalPages = 0
-        for (p in pdfPaths) {
-            val f = File(p)
-            if (f.exists()) {
-                runCatching {
-                    ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                        PdfRenderer(pfd).use { r -> totalPages += r.pageCount }
+        val validFiles = pdfPaths.map { File(it) }.filter { it.exists() }
+        if (validFiles.size < 2) return@withContext null
+        ensurePdfBox(context)
+
+        try {
+            val totalFiles = validFiles.size
+            onProgress(0, totalFiles)
+            val merger = PDFMergerUtility()
+            validFiles.forEachIndexed { idx, file ->
+                coroutineContext.ensureActive()
+                merger.addSource(file)
+                onProgress(idx + 1, totalFiles)
+            }
+            savePdfToDownloads(context, outputName) { fos ->
+                merger.destinationStream = fos
+                merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
+                fos.flush()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2-Stage Hybrid Ultra PDF Compressor (Pass 1: PDFBox Content-Aware Image &
+    // Bloat Optimizer + Cross-Page Dedup | Pass 2: Native Artifex MuPDF C Engine)
+    // -------------------------------------------------------------------------
+    private fun isNearlyGrayscale(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return false
+        val stepX = (w / 14).coerceAtLeast(1)
+        val stepY = (h / 14).coerceAtLeast(1)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val r = Color.red(px)
+                val g = Color.green(px)
+                val b = Color.blue(px)
+                if (kotlin.math.abs(r - g) > 14 || kotlin.math.abs(g - b) > 14 || kotlin.math.abs(r - b) > 14) {
+                    return false
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return true
+    }
+
+    private fun toGrayscaleBitmap(src: Bitmap, boostContrast: Boolean): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val cm = ColorMatrix().apply { setSaturation(0f) }
+        if (boostContrast) {
+            val c = 1.18f
+            val t = (-0.5f * c + 0.5f) * 255f
+            cm.postConcat(
+                ColorMatrix(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, t,
+                        0f, c, 0f, 0f, t,
+                        0f, 0f, c, 0f, t,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
+        canvas.drawBitmap(src, 0f, 0f, paint)
+        return out
+    }
+
+    private fun optimizeResourcesRecursive(
+        doc: PDDocument,
+        resources: PDResources?,
+        level: CompressLevel,
+        visitedStreams: HashSet<COSStream>,
+        dedupByHash: HashMap<String, PDImageXObject>,
+        depth: Int = 0
+    ) {
+        if (resources == null || depth > 5) return
+        val names = try { resources.xObjectNames.toList() } catch (_: Throwable) { return }
+        for (name in names) {
+            val xobj = try { resources.getXObject(name) } catch (_: Throwable) { continue }
+            when (xobj) {
+                is PDFormXObject -> {
+                    val cos = xobj.cosObject
+                    if (visitedStreams.add(cos)) {
+                        optimizeResourcesRecursive(doc, xobj.resources, level, visitedStreams, dedupByHash, depth + 1)
+                    }
+                }
+                is PDImageXObject -> {
+                    val cos = xobj.cosObject
+                    // Skip tiny icons, stencil masks, or alpha-masked logos to preserve sharp transparency
+                    if (xobj.isStencil || xobj.softMask != null) continue
+                    val origLen = cos.length
+                    if (origLen < 12 * 1024L) continue
+                    if (!visitedStreams.add(cos)) continue
+
+                    var rawBmp: Bitmap? = null
+                    var scaledBmp: Bitmap? = null
+                    var grayBmp: Bitmap? = null
+                    try {
+                        rawBmp = xobj.image ?: continue
+                        val origW = rawBmp.width
+                        val origH = rawBmp.height
+                        if (origW < 64 || origH < 64) continue
+
+                        val maxSide = max(origW, origH)
+                        val targetBmp = if (maxSide > level.maxDimPx) {
+                            val scale = level.maxDimPx.toFloat() / maxSide.toFloat()
+                            val nw = (origW * scale).roundToInt().coerceAtLeast(1)
+                            val nh = (origH * scale).roundToInt().coerceAtLeast(1)
+                            scaledBmp = Bitmap.createScaledBitmap(rawBmp, nw, nh, true)
+                            scaledBmp!!
+                        } else {
+                            rawBmp
+                        }
+
+                        val isGray = isNearlyGrayscale(targetBmp)
+                        val encodeBmp = if (isGray) {
+                            grayBmp = toGrayscaleBitmap(targetBmp, boostContrast = (level == CompressLevel.AGGRESSIVE))
+                            grayBmp!!
+                        } else {
+                            targetBmp
+                        }
+
+                        val baos = ByteArrayOutputStream()
+                        val effectiveQ = if (isGray) (level.jpegQuality - 6).coerceAtLeast(38) else level.jpegQuality
+                        encodeBmp.compress(Bitmap.CompressFormat.JPEG, effectiveQ, baos)
+                        val jpegBytes = baos.toByteArray()
+
+                        // Strict size guard: only replace if at least 8% smaller than original stream
+                        if (jpegBytes.size.toLong() < (origLen * 92L) / 100L) {
+                            val digest = MessageDigest.getInstance("SHA-256").digest(jpegBytes)
+                            val hash = digest.take(12).joinToString("") { "%02x".format(it) }
+                            val replacement = dedupByHash.getOrPut(hash) {
+                                PDImageXObject.createFromByteArray(doc, jpegBytes, name.name)
+                            }
+                            resources.put(name, replacement)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        grayBmp?.recycle()
+                        scaledBmp?.recycle()
+                        rawBmp?.recycle()
                     }
                 }
             }
         }
-        if (totalPages <= 0) return@withContext null
-        val targetW = exportResolutionForPages(totalPages)
+    }
 
-        val doc = PdfDocument()
-        var outNum = 0
+    suspend fun compressPdfUltra(
+        context: Context,
+        pdfPath: String,
+        level: CompressLevel,
+        outputName: String,
+        onStatus: (stageText: String, progress: Float) -> Unit = { _, _ -> }
+    ): CompressResult? = withContext(Dispatchers.IO) {
+        val src = File(pdfPath)
+        if (!src.exists()) return@withContext null
+        val origBytes = src.length()
+        if (origBytes <= 0L) return@withContext null
+        ensurePdfBox(context)
+
+        val workDir = exportsDir(context)
+        val seq = tmpSeq.incrementAndGet()
+        val pass1File = File(workDir, "cmp_p1_$seq.pdf")
+        val pass2File = File(workDir, "cmp_p2_$seq.pdf")
+
+        var pdDoc: PDDocument? = null
+        var fitzDoc: FitzDocument? = null
         try {
-            for (path in pdfPaths) {
-                val f = File(path)
-                if (!f.exists()) continue
-                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        for (i in 0 until renderer.pageCount) {
-                            coroutineContext.ensureActive()
-                            renderer.openPage(i).use { page ->
-                                val aspect = (page.height.toFloat() / page.width.coerceAtLeast(1).toFloat())
-                                    .coerceIn(0.35f, 3.5f)
-                                val w = targetW
-                                val h = (w * aspect).roundToInt().coerceIn(1, MAX_BITMAP_DIM)
-                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                try {
-                                    bmp.eraseColor(Color.WHITE)
-                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                    outNum++
-                                    val pageInfo = PdfDocument.PageInfo.Builder(w, h, outNum).create()
-                                    val outPage = doc.startPage(pageInfo)
-                                    outPage.canvas.drawBitmap(bmp, 0f, 0f, null)
-                                    doc.finishPage(outPage)
-                                } finally {
-                                    bmp.recycle()
-                                }
-                            }
-                            onProgress(outNum, totalPages)
-                        }
+            // PASS 1: PDFBox Content-Aware Image Optimization + Dedup + Invisible Bloat Stripping
+            onStatus("Aşama 1/2: Görseller ve gömülü nesneler optimize ediliyor...", 0.05f)
+            pdDoc = PDDocument.load(src, MemoryUsageSetting.setupTempFileOnly())
+            val totalPages = pdDoc.numberOfPages.coerceAtLeast(1)
+
+            // Strip invisible Adobe Illustrator / Photoshop PieceInfo & XMP metadata bloat
+            runCatching {
+                pdDoc.documentCatalog.metadata = null
+                pdDoc.documentCatalog.cosObject.removeItem(COSName.PIECE_INFO)
+                pdDoc.documentCatalog.cosObject.removeItem(COSName.METADATA)
+            }
+
+            val visitedStreams = HashSet<COSStream>()
+            val dedupByHash = HashMap<String, PDImageXObject>()
+            for (i in 0 until pdDoc.numberOfPages) {
+                coroutineContext.ensureActive()
+                val page = pdDoc.getPage(i)
+                runCatching {
+                    page.cosObject.removeItem(COSName.PIECE_INFO)
+                    page.cosObject.removeItem(COSName.THUMB)
+                    page.cosObject.removeItem(COSName.METADATA)
+                }
+                optimizeResourcesRecursive(pdDoc, page.resources, level, visitedStreams, dedupByHash)
+                val frac = 0.05f + 0.65f * ((i + 1).toFloat() / totalPages.toFloat())
+                onStatus("Aşama 1/2: Sayfa ${i + 1}/$totalPages optimize edildi", frac)
+            }
+            pdDoc.save(pass1File)
+            pdDoc.close()
+            pdDoc = null
+
+            // PASS 2: Native Artifex MuPDF C Engine (garbage=4 stream dedup + PDF 1.5 Object Streams + Flate)
+            coroutineContext.ensureActive()
+            onStatus("Aşama 2/2: MuPDF C motoru nesne akışlarını sıkıştırıyor...", 0.78f)
+            var muPdfOk = false
+            try {
+                fitzDoc = FitzDocument.openDocument(pass1File.absolutePath)
+                val pdfFitz = fitzDoc as? FitzPdfDocument
+                if (pdfFitz != null) {
+                    pdfFitz.save(
+                        pass2File.absolutePath,
+                        "garbage=4,deflate,compress,compress-images,compress-fonts,clean"
+                    )
+                    if (pass2File.exists() && pass2File.length() > 128L) {
+                        muPdfOk = true
                     }
                 }
+            } catch (_: Throwable) {
+                muPdfOk = false
+            } finally {
+                runCatching { fitzDoc?.destroy() }
+                fitzDoc = null
             }
-            savePdfToDownloads(context, outputName) { fos -> doc.writeTo(fos) }
+
+            // Pick the strictly smallest valid file (guaranteed never larger than original!)
+            val candidates = mutableListOf<Pair<File, Boolean>>()
+            if (muPdfOk && pass2File.exists() && pass2File.length() > 128L) {
+                candidates.add(Pair(pass2File, true))
+            }
+            if (pass1File.exists() && pass1File.length() > 128L) {
+                candidates.add(Pair(pass1File, false))
+            }
+            candidates.add(Pair(src, false))
+
+            val best = candidates.minByOrNull { it.first.length() } ?: Pair(src, false)
+            onStatus("Kaydediliyor...", 0.95f)
+
+            val uri = savePdfToDownloads(context, outputName) { fos ->
+                FileInputStream(best.first).use { fis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            } ?: return@withContext null
+
+            onStatus("Tamamlandı", 1f)
+            CompressResult(
+                uri = uri,
+                originalBytes = origBytes,
+                compressedBytes = best.first.length(),
+                usedMuPdfEngine = best.second
+            )
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { doc.close() }
+            runCatching { fitzDoc?.destroy() }
+            runCatching { pdDoc?.close() }
+            if (pass1File.exists()) pass1File.delete()
+            if (pass2File.exists()) pass2File.delete()
         }
     }
 

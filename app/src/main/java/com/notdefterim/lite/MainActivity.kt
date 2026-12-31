@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DarkMode
@@ -396,6 +397,7 @@ private fun HomeScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var deleteFolderTarget by remember { mutableStateOf<String?>(null) }
     var showMergeDialog by remember { mutableStateOf(false) }
+    var compressTarget by remember { mutableStateOf<RecentPdf?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onImportUri(uri)
@@ -678,6 +680,10 @@ private fun HomeScreen(
                     sheetPdf = null
                     onRefresh()
                 }
+                SheetActionRow(Icons.Default.Compress, "PDF Sıkıştır (Ultra)") {
+                    sheetPdf = null
+                    compressTarget = target
+                }
                 SheetActionRow(Icons.Default.Share, "Paylaş") {
                     sheetPdf = null
                     PdfLiteEngine.sharePdf(context, target.path, target.title)
@@ -806,6 +812,14 @@ private fun HomeScreen(
             dismissButton = {
                 TextButton(onClick = { deleteFolderTarget = null }) { Text("İptal") }
             }
+        )
+    }
+
+    compressTarget?.let { target ->
+        CompressPdfDialog(
+            pdfPath = target.path,
+            pdfTitle = target.title,
+            onDismiss = { compressTarget = null }
         )
     }
 
@@ -1103,6 +1117,7 @@ private fun ReaderScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showJumpDialog by remember { mutableStateOf(false) }
     var showSplitDialog by remember { mutableStateOf(false) }
+    var showCompressDialog by remember { mutableStateOf(false) }
 
     // View reference & triggers
     var readerViewRef by remember { mutableStateOf<PdfReaderView?>(null) }
@@ -1594,6 +1609,11 @@ private fun ReaderScreen(
                                     text = { Text("PDF Böl") },
                                     leadingIcon = { Icon(Icons.Default.ContentCut, contentDescription = null) },
                                     onClick = { showSplitDialog = true; showOverflowMenu = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("PDF Sıkıştır (Ultra)") },
+                                    leadingIcon = { Icon(Icons.Default.Compress, contentDescription = null) },
+                                    onClick = { showCompressDialog = true; showOverflowMenu = false }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Yazdır") },
@@ -2136,6 +2156,14 @@ private fun ReaderScreen(
         )
     }
 
+    if (showCompressDialog) {
+        CompressPdfDialog(
+            pdfPath = pdfPath,
+            pdfTitle = pdfTitle,
+            onDismiss = { showCompressDialog = false }
+        )
+    }
+
     // Security Report Dialog
     if (showSecurityDialog) {
         val rep = securityReport
@@ -2172,4 +2200,124 @@ private fun ReaderScreen(
             }
         )
     }
+}
+
+@Composable
+private fun CompressPdfDialog(
+    pdfPath: String,
+    pdfTitle: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var selectedLevel by remember { mutableStateOf(CompressLevel.BALANCED) }
+    var outName by remember { mutableStateOf("${pdfTitle}_sikistirilmis") }
+    var running by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf("") }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var result by remember { mutableStateOf<CompressResult?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!running) onDismiss() },
+        title = { Text("PDF Sıkıştır (Ultra Hibrit)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (result != null) {
+                    val r = result!!
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF16A34A).copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "${PdfLiteEngine.formatSize(r.originalBytes)}  →  ${PdfLiteEngine.formatSize(r.compressedBytes)}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = Color(0xFF16A34A)
+                            )
+                            Text(
+                                "%${r.savedPercent} küçüldü • İndirilenler klasörüne kaydedildi",
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                if (r.usedMuPdfEngine) "Motor: PDFBox Görsel + MuPDF C (Object Streams)"
+                                else "Motor: PDFBox Görsel Optimizasyon",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        "Metin, vektör ve OCR katmanına dokunmadan gömülü görselleri, tekrarları ve PDF nesne akışlarını 2 aşamalı (PDFBox + MuPDF C) sıkıştırır.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = outName,
+                        onValueChange = { outName = it },
+                        singleLine = true,
+                        label = { Text("Çıktı Dosya Adı") },
+                        enabled = !running,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (lvl in CompressLevel.entries) {
+                            FilterChip(
+                                selected = selectedLevel == lvl,
+                                onClick = { if (!running) selectedLevel = lvl },
+                                label = { Text(lvl.label) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    if (running) {
+                        Text(statusText, fontSize = 12.sp)
+                        LinearProgressIndicator(
+                            progress = { progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (result != null) {
+                TextButton(onClick = onDismiss) { Text("Tamam") }
+            } else {
+                TextButton(
+                    enabled = !running && outName.isNotBlank(),
+                    onClick = {
+                        running = true
+                        statusText = "Başlatılıyor..."
+                        progress = 0.02f
+                        scope.launch {
+                            val res = PdfLiteEngine.compressPdfUltra(
+                                context = context,
+                                pdfPath = pdfPath,
+                                level = selectedLevel,
+                                outputName = outName
+                            ) { st, pr ->
+                                statusText = st
+                                progress = pr
+                            }
+                            running = false
+                            if (res != null) {
+                                result = res
+                            } else {
+                                Toast.makeText(context, "Sıkıştırma başarısız oldu", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                ) { Text("Sıkıştır") }
+            }
+        },
+        dismissButton = {
+            if (result == null) {
+                TextButton(enabled = !running, onClick = onDismiss) { Text("İptal") }
+            }
+        }
+    )
 }
